@@ -1065,6 +1065,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "portos-jsonrpc"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "portos-types"
 version = "0.1.0"
 dependencies = [
