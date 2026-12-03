@@ -1,0 +1,12 @@
+portos-rs
+Copyright 2026 Port OS
+
+This product includes software developed by OpenAI as part of OpenAI Codex
+(https://github.com/openai/codex), licensed under the Apache License, Version 2.0:
+
+OpenAI Codex
+Copyright 2025 OpenAI
+
+The JSON-RPC line codec, request correlation and stdio framing in crates/portos-jsonrpc
+are derived from the portos-echo `echo-codex` crate, which speaks the Codex app-server
+protocol and follows the OpenAI Codex implementation.
