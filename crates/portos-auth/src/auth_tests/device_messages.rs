@@ -147,14 +147,17 @@ fn dispatch(correlation: Option<&str>) -> Value {
     message("control-routes-provider", "error-dispatch", correlation, &failure())
 }
 
-/// A declaration of `DEVICE` listing `interfaces`, with no profile.
+/// A declaration of `DEVICE` on the generic `device` profile listing
+/// `interfaces`.
 fn declaration(interfaces: &[&str]) -> Value {
     let interfaces: Vec<_> = interfaces
         .iter()
         .map(|name| json!({"name":format!("{PREFIX}{name}"),"version":"1.0"}))
         .collect();
-    let route =
-        json!({"associatedPluginRouteId":DEVICE,"interfaces":interfaces,"ontologicalTypes":["VOICE_ASSISTANT"]});
+    let route = json!({
+        "associatedPluginRouteId":DEVICE,"externalId":DEVICE,"pluginProfileId":"device",
+        "name":{"type":"PLAIN","value":"Kitchen Echo"},"ontologicalTypes":["VOICE_ASSISTANT"],"interfaces":interfaces,
+    });
     message(
         "route-discovery",
         "route-discovery-report",
@@ -188,9 +191,18 @@ async fn t3_device_messages_report_and_raise_events_only_for_declared_routes() {
     let mut stray = report(40, None);
     stray["extra"] = json!(true);
     let unavailable = with_unavailable(report(40, None));
+    let mut no_profile = declaration(&["speaker"]);
+    no_profile["payload"]["routes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("pluginProfileId");
+    let mut short_name = declaration(&["speaker"]);
+    short_name["payload"]["routes"][0]["interfaces"][0]["name"] = json!("speaker");
     let steps = [
         ("undeclared", report(40, None), 404),
         ("no interfaces", declaration(&[]), 400),
+        ("no profile", no_profile, 400),
+        ("short interface name", short_name, 400),
         ("speaker only", declaration(&["speaker"]), 202),
         ("state", report(40, None), 202),
         ("undeclared event", ended.clone(), 422),
@@ -218,6 +230,8 @@ async fn t3_device_messages_report_and_raise_events_only_for_declared_routes() {
     let refusals = [
         "a report item names an undeclared route",
         "a route lists its interfaces",
+        "a route declaration is {routes: [...]}",
+        "an interface is named by its canonical id at version 1.0",
         "the route does not declare the message's interface",
         "envelope fields",
         "unavailableAttributes on an uncorrelated report",

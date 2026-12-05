@@ -6,8 +6,10 @@
 //! A message with `context.correlationToken` is a reply: it must answer an
 //! open command (the command's `header.id`), once. Without one it is a
 //! `route-discovery-report`, a `control-routes-provider/attribute-report` or an
-//! `assistant-session/session-ended` event. A declaration needs no profile:
-//! each route lists its interfaces, at least one. Reports must name the paired
+//! `assistant-session/session-ended` event. A declared route names a profile
+//! (the generic `device`, or any other non-empty id), at least one type, and
+//! its interfaces by canonical id at version 1.0, at least one, each once; the
+//! route then answers exactly those interfaces. Reports must name the paired
 //! deviceId or a declared route, and every report item a declared route; only
 //! a correlated report may list `unavailableAttributes` (403 otherwise). An
 //! event, like a command ([`EndpointState::open_command`]), needs a declared route that lists
@@ -295,9 +297,9 @@ struct Declaration {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Route {
     associated_plugin_route_id: String,
-    plugin_profile_id: Option<String>,
+    plugin_profile_id: String,
     interfaces: Vec<RouteInterface>,
-    ontological_types: Vec<Value>,
+    ontological_types: Vec<String>,
     external_id: Option<String>,
     name: Option<Value>,
     description: Option<Value>,
@@ -342,11 +344,23 @@ fn declaration(payload: &Value) -> Result<DeclaredRoutes, &'static str> {
         if !route_id(&route.associated_plugin_route_id) {
             return Err("route id");
         }
-        if route.plugin_profile_id.as_deref().is_some_and(str::is_empty) {
+        if route.plugin_profile_id.is_empty() {
             return Err("an empty pluginProfileId");
+        }
+        if route.ontological_types.is_empty() || route.ontological_types.iter().any(String::is_empty) {
+            return Err("a route names its type");
         }
         if route.interfaces.is_empty() {
             return Err("a route lists its interfaces");
+        }
+        if route.interfaces.iter().any(|interface| {
+            interface.version != VERSION
+                || interface
+                    .name
+                    .strip_prefix(CAPABILITY_PREFIX)
+                    .is_none_or(|name| name.is_empty() || name.contains('/'))
+        }) {
+            return Err("an interface is named by its canonical id at version 1.0");
         }
         if assigned
             .iter()
@@ -354,7 +368,11 @@ fn declaration(payload: &Value) -> Result<DeclaredRoutes, &'static str> {
         {
             return Err("a route sets a field Port OS assigns");
         }
-        let interfaces = route.interfaces.into_iter().map(|interface| interface.name).collect();
+        let listed = route.interfaces.len();
+        let interfaces: BTreeSet<String> = route.interfaces.into_iter().map(|interface| interface.name).collect();
+        if interfaces.len() != listed {
+            return Err("a route lists an interface twice");
+        }
         if ids.insert(route.associated_plugin_route_id, interfaces).is_some() {
             return Err("a route is declared twice");
         }
