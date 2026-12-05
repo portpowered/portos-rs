@@ -147,6 +147,29 @@ fn dispatch(correlation: Option<&str>) -> Value {
     message("control-routes-provider", "error-dispatch", correlation, &failure())
 }
 
+/// A declaration of `DEVICE` listing `interfaces`, with no profile.
+fn declaration(interfaces: &[&str]) -> Value {
+    let interfaces: Vec<_> = interfaces
+        .iter()
+        .map(|name| json!({"name":format!("{PREFIX}{name}"),"version":"1.0"}))
+        .collect();
+    let route =
+        json!({"associatedPluginRouteId":DEVICE,"interfaces":interfaces,"ontologicalTypes":["VOICE_ASSISTANT"]});
+    message(
+        "route-discovery",
+        "route-discovery-report",
+        None,
+        &json!({"routes":[route]}),
+    )
+}
+
+/// A gateway command to `DEVICE` with `header.id` `id`.
+fn command(id: &str, interface: &str) -> Value {
+    let mut command = message(interface, "set-volume", None, &json!({"volume":10}));
+    command["header"]["id"] = json!(id);
+    command
+}
+
 async fn post_all(mock: &Mock, bearer: &str, steps: &[(&str, Value, u16)]) {
     for (key, body, status) in steps {
         assert_eq!(post(mock, "/messages", bearer, key, body).await, *status, "{key}");
@@ -158,41 +181,42 @@ async fn t3_device_messages_report_and_raise_events_only_for_declared_routes() {
     let mock = Mock::start().await;
     let home = tempfile::tempdir().unwrap();
     let bearer = paired(&mock, home.path()).await;
-    let route = json!({"associatedPluginRouteId":DEVICE,"pluginProfileId":"synthetic-profile",
-        "interfaces":[],"ontologicalTypes":["CAMERA"]});
-    let declaration = message(
-        "route-discovery",
-        "route-discovery-report",
-        None,
-        &json!({"routes":[route]}),
-    );
     let ended = json!({"sessionId":"s-1","origin":"WAKE","reason":"USER","endedAt":NOW});
+    let ended = message("assistant-session", "session-ended", None, &ended);
     let mut stray = report(40, None);
     stray["extra"] = json!(true);
     let unavailable = with_unavailable(report(40, None));
     let steps = [
         ("undeclared", report(40, None), 404),
-        ("declare", declaration, 202),
+        ("no interfaces", declaration(&[]), 400),
+        ("speaker only", declaration(&["speaker"]), 202),
         ("state", report(40, None), 202),
-        (
-            "event",
-            message("assistant-session", "session-ended", None, &ended),
-            202,
-        ),
+        ("undeclared event", ended.clone(), 422),
+        ("declare", declaration(&["speaker", "assistant-session"]), 202),
+        ("event", ended, 202),
         ("unknown field", stray, 400),
         ("unavailable", unavailable, 403),
         ("uncorrelated error", dispatch(None), 400),
     ];
     post_all(&mock, &bearer, &steps).await;
     let accepted: Vec<_> = mock.messages().into_iter().map(|posted| posted.name).collect();
-    assert_eq!(
-        accepted,
-        ["route-discovery-report", "attribute-report", "session-ended"]
-    );
+    let names = [
+        "route-discovery-report",
+        "attribute-report",
+        "route-discovery-report",
+        "session-ended",
+    ];
+    assert_eq!(accepted, names);
     let state = mock.state.lock().unwrap();
-    assert_eq!(state.endpoint.declared_routes, [DEVICE.to_owned()].into());
+    let interfaces = [format!("{PREFIX}assistant-session"), format!("{PREFIX}speaker")];
+    assert_eq!(
+        state.endpoint.declared_routes,
+        [(DEVICE.to_owned(), interfaces.into())].into()
+    );
     let refusals = [
         "a report item names an undeclared route",
+        "a route lists its interfaces",
+        "the route does not declare the message's interface",
         "envelope fields",
         "unavailableAttributes on an uncorrelated report",
         "not a route declaration, attribute report, event or correlated reply",
@@ -205,9 +229,18 @@ async fn t3_device_replies_answer_each_open_command_once_by_correlation_token() 
     let mock = Mock::start().await;
     let home = tempfile::tempdir().unwrap();
     let bearer = paired(&mock, home.path()).await;
+    post_all(&mock, &bearer, &[("declare", declaration(&["speaker"]), 202)]).await;
     {
         let mut state = mock.state.lock().unwrap();
-        state.endpoint.open_requests.extend(["cmd-1".into(), "cmd-2".into()]);
+        // Port OS sends a command only for an interface the route declared.
+        let endpoint = &mut state.endpoint;
+        assert_eq!(
+            endpoint.open_command(&command("cmd-0", "snapshot"), true),
+            Err((422, "the route does not declare the message's interface"))
+        );
+        assert_eq!(endpoint.open_command(&command("cmd-1", "speaker"), true), Ok(()));
+        assert_eq!(endpoint.open_command(&command("cmd-2", "speaker"), true), Ok(()));
+        assert_eq!(endpoint.open_command(&command("cmd-3", "speaker"), false), Ok(()));
         let faults = [MessageFault::Status(503)].into();
         state.message_faults.insert("cmd-2".into(), faults);
     }
@@ -219,7 +252,7 @@ async fn t3_device_replies_answer_each_open_command_once_by_correlation_token() 
         ("ack", with_unavailable(report(60, Some("cmd-2"))), 202),
     ];
     post_all(&mock, &bearer, &steps).await;
-    assert_eq!(mock.messages().len(), 2, "a retried key is accepted once");
+    assert_eq!(mock.messages().len(), 3, "the declaration, then each reply once");
     let reply = mock.reply("cmd-1").unwrap();
     assert!(reply.is("control-routes-provider", "error-dispatch"));
     assert_eq!((reply.route.as_str(), &reply.payload), (DEVICE, &failure()));

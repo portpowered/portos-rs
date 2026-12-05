@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod device;
-pub use device::DeviceMessage;
+pub use device::{DeclaredRoutes, DeviceMessage, Refusal};
 
 /// The live Port OS contract, enforced once `enable_endpoint_audience` is called.
 #[derive(Default)]
@@ -45,8 +45,9 @@ pub struct EndpointState {
     /// Command ids (`header.id`) one reply may still answer; a reply whose
     /// `context.correlationToken` is not here gets 404.
     pub open_requests: BTreeSet<String>,
-    /// The route ids the device's last accepted `route-discovery-report` declared.
-    pub declared_routes: BTreeSet<String>,
+    /// The routes the device's last accepted `route-discovery-report` declared,
+    /// each with the interface namespaces it lists.
+    pub declared_routes: DeclaredRoutes,
     /// Plugin ids the pairing exchange accepts; empty means [`PORTOS_DEVICE_PLUGIN`]
     /// alone. Each is held to the Port OS Device pairing data.
     pub plugin_ids: BTreeSet<String>,
@@ -145,9 +146,13 @@ pub(super) fn installed(state: &State) -> bool {
 }
 
 /// Seed a completed exchange recorded on the current device authorization,
-/// with the route the device declared before the restart.
+/// with the route the device declared before the restart. Its interfaces are
+/// unknown, so no command or event passes until the device declares again.
 pub(super) fn already_claimed(state: &mut State, device_id: String) {
-    state.endpoint.declared_routes.insert(device_id.clone());
+    state
+        .endpoint
+        .declared_routes
+        .insert(device_id.clone(), BTreeSet::new());
     state.endpoint.device_id = Some(device_id);
     let key = state.key.as_ref().map_or_default(Value::to_string);
     state.endpoint.linked_keys.insert(key);
@@ -413,7 +418,12 @@ fn messages(request: &Request, state: &mut State) -> (u16, Value) {
         }
         Err((status, reason)) => {
             state.endpoint.refusals.push(reason.into());
-            let code = if status == 404 { "NOT_FOUND" } else { "BAD_REQUEST" };
+            let code = match status {
+                404 => "NOT_FOUND",
+                403 => "FORBIDDEN",
+                422 => "MESSAGE_UNSUPPORTED",
+                _ => "BAD_REQUEST",
+            };
             (status, json!({"code":code}))
         }
     }

@@ -18,8 +18,8 @@ mod http;
 #[path = "mock_portos/mod.rs"]
 mod portos;
 pub use portos::{
-    AUTH_LINK, DeviceMessage, ECHO_ENDPOINT_ID, EndpointState, OTHER_DEVICE, PORTOS_DEVICE_PLUGIN, ROUTE_TOKEN,
-    STALE_ENDPOINT_ID, STALE_LINK,
+    AUTH_LINK, DeclaredRoutes, DeviceMessage, ECHO_ENDPOINT_ID, EndpointState, OTHER_DEVICE, PORTOS_DEVICE_PLUGIN,
+    ROUTE_TOKEN, Refusal, STALE_ENDPOINT_ID, STALE_LINK,
 };
 #[path = "mock_proofs.rs"]
 #[cfg(test)]

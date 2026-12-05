@@ -6,15 +6,18 @@
 //! A message with `context.correlationToken` is a reply: it must answer an
 //! open command (the command's `header.id`), once. Without one it is a
 //! `route-discovery-report`, a `control-routes-provider/attribute-report` or an
-//! `assistant-session/session-ended` event. Reports and events must name the
-//! paired deviceId or a declared route, and every report item a declared route;
-//! only a correlated report may list `unavailableAttributes` (403 otherwise).
+//! `assistant-session/session-ended` event. A declaration needs no profile:
+//! each route lists its interfaces, at least one. Reports must name the paired
+//! deviceId or a declared route, and every report item a declared route; only
+//! a correlated report may list `unavailableAttributes` (403 otherwise). An
+//! event, like a command ([`EndpointState::open_command`]), needs a declared route that lists
+//! its interface (422 otherwise).
 use super::EndpointState;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use portos_types::endpoint::{CAPABILITY_PREFIX, MAX_SNAPSHOT_BYTES, VERSION};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const ROUTE_DISCOVERY: &str = "route-discovery";
 pub const ROUTE_DISCOVERY_REPORT: &str = "route-discovery-report";
@@ -144,17 +147,54 @@ pub(super) fn decode(body: &Value) -> Result<DeviceMessage, &'static str> {
 }
 
 /// Why Port OS refuses a decoded message: 404 for an unknown command or route,
-/// 403 for an attribute policy refusal, 400 otherwise.
-pub(super) type Refusal = (u16, &'static str);
+/// 403 for an attribute policy refusal, 422 for an interface the route does
+/// not declare, 400 otherwise.
+pub type Refusal = (u16, &'static str);
 
-/// Admit one decoded message; a declaration returns the route ids it declares.
+/// Each declared route id and the interface namespaces it lists.
+pub type DeclaredRoutes = BTreeMap<String, BTreeSet<String>>;
+
+/// Whether `route` declared the interface `namespace`: Port OS sends a command
+/// and admits an event only then.
+fn declares(endpoint: &EndpointState, route: &str, namespace: &str) -> Result<(), Refusal> {
+    match endpoint.declared_routes.get(route) {
+        None => Err((404, "the message targets an undeclared route")),
+        Some(interfaces) if !interfaces.contains(namespace) => {
+            Err((422, "the route does not declare the message's interface"))
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+impl EndpointState {
+    /// Open one gateway command for its reply, as the host does before it sends
+    /// the frame: it must target a declared route that lists its interface. An
+    /// unawaited command is checked but opens nothing.
+    /// # Errors
+    /// The refusal Port OS answers the caller with; no frame is sent.
+    pub fn open_command(&mut self, command: &Value, awaited: bool) -> Result<(), Refusal> {
+        let (Some(namespace), Some(route)) = (
+            command["header"]["namespace"].as_str(),
+            command["target"]["value"].as_str(),
+        ) else {
+            return Err((400, "a command names its namespace and target route"));
+        };
+        declares(self, route, namespace)?;
+        if let Some(id) = command["header"]["id"].as_str().filter(|_| awaited) {
+            self.open_requests.insert(id.into());
+        }
+        Ok(())
+    }
+}
+
+/// Admit one decoded message; a declaration returns the routes it declares.
 pub(super) fn admit(
     message: &DeviceMessage,
     endpoint: &EndpointState,
     now_ms: i64,
-) -> Result<Option<BTreeSet<String>>, Refusal> {
+) -> Result<Option<DeclaredRoutes>, Refusal> {
     let device = endpoint.device_id.as_deref().filter(|device| !device.is_empty());
-    let known = |route: &str| device == Some(route) || endpoint.declared_routes.contains(route);
+    let known = |route: &str| device == Some(route) || endpoint.declared_routes.contains_key(route);
     if let Some(token) = &message.correlation_token {
         if !endpoint.open_requests.contains(token) {
             return Err((404, "correlationToken answers no open command"));
@@ -177,13 +217,14 @@ pub(super) fn admit(
             if endpoint.route_delay > 0 {
                 return Err((404, "no route for the device yet"));
             }
-            if !known(&message.route) {
-                return Err((404, "the message targets an undeclared route"));
-            }
             if message.name == SESSION_ENDED {
+                declares(endpoint, &message.route, &message.namespace)?;
                 return session_ended(&message.payload, now_ms)
                     .map(|()| None)
                     .map_err(|reason| (400, reason));
+            }
+            if !known(&message.route) {
+                return Err((404, "the message targets an undeclared route"));
             }
             let routes = attribute_report(&message.payload, now_ms).map_err(|reason| (400, reason))?;
             // Port OS takes unavailable attributes only on a correlated native-group read.
@@ -194,7 +235,7 @@ pub(super) fn admit(
             {
                 return Err((403, "unavailableAttributes on an uncorrelated report"));
             }
-            if routes.iter().any(|route| !endpoint.declared_routes.contains(route)) {
+            if routes.iter().any(|route| !endpoint.declared_routes.contains_key(route)) {
                 return Err((404, "a report item names an undeclared route"));
             }
             Ok(None)
@@ -253,7 +294,7 @@ struct Declaration {
 struct Route {
     associated_plugin_route_id: String,
     plugin_profile_id: Option<String>,
-    interfaces: Vec<Value>,
+    interfaces: Vec<RouteInterface>,
     ontological_types: Vec<Value>,
     external_id: Option<String>,
     name: Option<Value>,
@@ -269,7 +310,18 @@ struct Route {
     associated_endpoint_id: Option<String>,
 }
 
-fn declaration(payload: &Value) -> Result<BTreeSet<String>, &'static str> {
+/// One interface a route lists, `name` being its canonical namespace.
+// Fields serde only checks: the device's unknown fields are refused.
+#[allow(dead_code)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouteInterface {
+    name: String,
+    version: String,
+    configuration: Option<Value>,
+}
+
+fn declaration(payload: &Value) -> Result<DeclaredRoutes, &'static str> {
     let declared = strict::<Declaration>(payload, "a route declaration is {routes: [...]}")?;
     if !(1..=MAX_ROUTES).contains(&declared.routes.len()) {
         return Err("a route declaration carries 1 to 32 routes");
@@ -277,7 +329,7 @@ fn declaration(payload: &Value) -> Result<BTreeSet<String>, &'static str> {
     if serde_json::to_vec(&payload["routes"]).map_or(usize::MAX, |bytes| bytes.len()) > MAX_DECLARATION {
         return Err("the route declaration is too large");
     }
-    let mut ids = BTreeSet::new();
+    let mut ids = DeclaredRoutes::new();
     for route in declared.routes {
         let assigned = [
             &route.id,
@@ -288,8 +340,11 @@ fn declaration(payload: &Value) -> Result<BTreeSet<String>, &'static str> {
         if !route_id(&route.associated_plugin_route_id) {
             return Err("route id");
         }
-        if route.plugin_profile_id.as_deref().is_none_or(str::is_empty) {
-            return Err("a route needs pluginProfileId");
+        if route.plugin_profile_id.as_deref().is_some_and(str::is_empty) {
+            return Err("an empty pluginProfileId");
+        }
+        if route.interfaces.is_empty() {
+            return Err("a route lists its interfaces");
         }
         if assigned
             .iter()
@@ -297,7 +352,8 @@ fn declaration(payload: &Value) -> Result<BTreeSet<String>, &'static str> {
         {
             return Err("a route sets a field Port OS assigns");
         }
-        if !ids.insert(route.associated_plugin_route_id) {
+        let interfaces = route.interfaces.into_iter().map(|interface| interface.name).collect();
+        if ids.insert(route.associated_plugin_route_id, interfaces).is_some() {
             return Err("a route is declared twice");
         }
     }
