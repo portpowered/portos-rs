@@ -1,13 +1,15 @@
 //! The live Port OS contract (2026-11-21) as the loopback fake enforces it:
 //! two RFC 8707 audiences from one sign-in, scopes per REST route and per MCP
-//! tool, the pairing exchange, route read-back and strict `report-state` bodies.
+//! tool, the pairing exchange, route read-back and the generic Port OS Device
+//! messages on `POST /messages` (route declarations, attribute reports, events
+//! and replies correlated by `context.correlationToken`).
 use super::{Request, State, wall_now};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-mod report;
-use report::envelope;
+mod device;
+pub use device::{DeclaredRoutes, DeviceMessage, Refusal};
 
 /// The live Port OS contract, enforced once `enable_endpoint_audience` is called.
 #[derive(Default)]
@@ -40,15 +42,25 @@ pub struct EndpointState {
     pub route_token_rejections: usize,
     /// List first a route an old pairing left for the same deviceId under this auth link.
     pub stale_link: Option<&'static str>,
-    /// Command ids one report may still answer; any other `requestId` gets 404.
+    /// Command ids (`header.id`) one reply may still answer; a reply whose
+    /// `context.correlationToken` is not here gets 404.
     pub open_requests: BTreeSet<String>,
-    /// Report idempotency keys already taken.
+    /// The routes the device's last accepted `route-discovery-report` declared,
+    /// each with the interface namespaces it lists.
+    pub declared_routes: DeclaredRoutes,
+    /// Plugin ids the pairing exchange accepts; empty means [`PORTOS_DEVICE_PLUGIN`]
+    /// alone. Each is held to the Port OS Device pairing data.
+    pub plugin_ids: BTreeSet<String>,
+    /// Every message `POST /messages` accepted, in order; a retried key adds none.
+    pub messages: Vec<DeviceMessage>,
+    /// Message idempotency keys already taken.
     pub report_keys: BTreeSet<String>,
-    /// Why each refused report was refused, for diagnostics.
+    /// Why each refused message was refused, for diagnostics.
     pub refusals: Vec<String>,
 }
 
-const PLUGIN_ID: &str = "port1/systems/zero/plugins/15badf8f-fe9b-4bf0-be33-2d7eb287f89f";
+/// The generic Port OS Device plugin.
+pub const PORTOS_DEVICE_PLUGIN: &str = "port1/systems/zero/plugins/ba3ab3a3-c7ea-4eaa-90a7-4ecd28fe856f";
 /// The auth link id the pairing exchange answers with.
 pub const AUTH_LINK: &str = "loopback link/%";
 /// The endpoint id route read-back returns for the paired Echo.
@@ -133,8 +145,14 @@ pub(super) fn installed(state: &State) -> bool {
         .is_some_and(|key| state.endpoint.linked_keys.contains(&key.to_string()))
 }
 
-/// Seed a completed exchange recorded on the current device authorization.
+/// Seed a completed exchange recorded on the current device authorization,
+/// with the route the device declared before the restart. Its interfaces are
+/// unknown, so no command or event passes until the device declares again.
 pub(super) fn already_claimed(state: &mut State, device_id: String) {
+    state
+        .endpoint
+        .declared_routes
+        .insert(device_id.clone(), BTreeSet::new());
     state.endpoint.device_id = Some(device_id);
     let key = state.key.as_ref().map_or_default(Value::to_string);
     state.endpoint.linked_keys.insert(key);
@@ -220,17 +238,39 @@ struct Exchange {
     auth_link_id: Option<String>,
 }
 
+/// The Port OS Device pairing data: a per-install UUID and, optionally, a name and model.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Identity {
     device_id: String,
-    device_name: String,
-    #[serde(default)]
+    device_name: Option<String>,
     model: Option<String>,
 }
 
 fn bounded(text: &str, max: usize) -> bool {
     (1..=max).contains(&text.chars().count())
+}
+
+/// A canonical, non-nil UUID: `8-4-4-4-12` hex digits.
+fn canonical_uuid(text: &str) -> bool {
+    let hyphens = [8, 13, 18, 23];
+    text.len() == 36
+        && text.char_indices().all(|(index, c)| {
+            if hyphens.contains(&index) {
+                c == '-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
+        && text.chars().any(|c| c.is_ascii_hexdigit() && c != '0')
+}
+
+fn accepts_plugin(endpoint: &EndpointState, plugin_id: &str) -> bool {
+    if endpoint.plugin_ids.is_empty() {
+        plugin_id == PORTOS_DEVICE_PLUGIN
+    } else {
+        endpoint.plugin_ids.contains(plugin_id)
+    }
 }
 
 fn exchange(request: &Request, state: &mut State) -> (u16, Value) {
@@ -241,11 +281,12 @@ fn exchange(request: &Request, state: &mut State) -> (u16, Value) {
         return (400, json!({}));
     };
     let identity = &install.plugin_authentication_data;
+    let text = |value: Option<&str>| value.is_none_or(|value| bounded(value, 64));
     if install.principal_id != "~self"
-        || install.plugin_id != PLUGIN_ID
-        || identity.device_id.trim().is_empty()
-        || !bounded(&identity.device_name, 64)
-        || identity.model.as_deref().is_some_and(|model| !bounded(model, 64))
+        || !accepts_plugin(&state.endpoint, &install.plugin_id)
+        || !canonical_uuid(&identity.device_id)
+        || !text(identity.device_name.as_deref())
+        || !text(identity.model.as_deref())
         || install.auth_link_id.as_deref().is_some_and(|link| link != AUTH_LINK)
     {
         return (400, json!({}));
@@ -337,13 +378,6 @@ fn owner_routes(state: &mut State, first_page: bool) -> Vec<Value> {
     results
 }
 
-fn request_id(request: &Request) -> Option<&str> {
-    request
-        .json
-        .as_ref()
-        .and_then(|body| body["payload"]["requestId"].as_str())
-}
-
 fn messages(request: &Request, state: &mut State) -> (u16, Value) {
     let claimed = request
         .headers
@@ -356,41 +390,41 @@ fn messages(request: &Request, state: &mut State) -> (u16, Value) {
     let Some(key) = request.headers.get("idempotency-key").cloned() else {
         return (400, json!({"code":"BAD_REQUEST"}));
     };
+    // A retry of an accepted message succeeds before anything is checked again.
     if state.endpoint.report_keys.contains(&key) {
         return (202, json!({}));
-    }
-    // A report without `requestId` is plain state. One with it must answer an
-    // open command, once; with no command waiting (a speaker ack after its
-    // caller gave up) Port OS answers 404.
-    if request_id(request).is_some_and(|id| !state.endpoint.open_requests.contains(id)) {
-        state.endpoint.refusals.push("requestId answers no open command".into());
-        return (404, json!({"code":"NOT_FOUND"}));
-    }
-    // Port OS has no route for the device until discovery lists it.
-    if request_id(request).is_none() && state.endpoint.route_delay > 0 {
-        return (404, json!({"code":"NOT_FOUND"}));
     }
     let now_ms = wall_now(state)
         .ok()
         .and_then(|now| i64::try_from(now).ok())
         .map_or(0, |now| now.saturating_mul(1000));
-    let device = state.endpoint.device_id.clone().unwrap_or_default();
-    match request
+    let admitted = request
         .json
         .as_ref()
-        .ok_or("not JSON")
-        .and_then(|body| envelope(body, &device, now_ms))
-    {
-        Ok(()) => {
-            if let Some(id) = request_id(request) {
-                state.endpoint.open_requests.remove(id);
+        .ok_or((400, "not JSON"))
+        .and_then(|body| device::decode(body).map_err(|reason| (400, reason)))
+        .and_then(|message| device::admit(&message, &state.endpoint, now_ms).map(|declared| (message, declared)));
+    match admitted {
+        Ok((message, declared)) => {
+            if let Some(token) = &message.correlation_token {
+                state.endpoint.open_requests.remove(token);
+            }
+            if let Some(routes) = declared {
+                state.endpoint.declared_routes = routes;
             }
             state.endpoint.report_keys.insert(key);
+            state.endpoint.messages.push(message);
             (202, json!({}))
         }
-        Err(reason) => {
+        Err((status, reason)) => {
             state.endpoint.refusals.push(reason.into());
-            (400, json!({"code":"BAD_REQUEST"}))
+            let code = match status {
+                404 => "NOT_FOUND",
+                403 => "FORBIDDEN",
+                422 => "MESSAGE_UNSUPPORTED",
+                _ => "BAD_REQUEST",
+            };
+            (status, json!({"code":code}))
         }
     }
 }
