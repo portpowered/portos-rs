@@ -11,7 +11,7 @@ const REGISTER: &str = "/custom/register";
 
 /// Poll to completion, keeping fake time manual while the runtime delivers
 /// socket readiness and runs the mock.
-pub(super) async fn drive<F: Future>(future: F) -> F::Output {
+pub(crate) async fn drive<F: Future>(future: F) -> F::Output {
     tokio::pin!(future);
     std::future::poll_fn(|cx| match future.as_mut().poll(cx) {
         Poll::Ready(value) => Poll::Ready(value),

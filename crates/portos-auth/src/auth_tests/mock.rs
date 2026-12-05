@@ -18,7 +18,8 @@ mod http;
 #[path = "mock_portos/mod.rs"]
 mod portos;
 pub use portos::{
-    AUTH_LINK, ECHO_ENDPOINT_ID, EndpointState, OTHER_DEVICE, ROUTE_TOKEN, STALE_ENDPOINT_ID, STALE_LINK,
+    AUTH_LINK, DeviceMessage, ECHO_ENDPOINT_ID, EndpointState, OTHER_DEVICE, PORTOS_DEVICE_PLUGIN, ROUTE_TOKEN,
+    STALE_ENDPOINT_ID, STALE_LINK,
 };
 #[path = "mock_proofs.rs"]
 #[cfg(test)]
@@ -41,6 +42,16 @@ pub struct Request {
     pub status: Option<u16>,
 }
 
+impl Request {
+    /// The `context.correlationToken` of a `POST /messages` body: the command a reply answers.
+    #[must_use]
+    pub fn correlation_token(&self) -> Option<&str> {
+        self.json.as_ref()?["context"]["correlationToken"].as_str()
+    }
+}
+
+/// A scripted answer to an accepted `POST /messages`, keyed in
+/// [`State::message_faults`] by the reply's `context.correlationToken`.
 pub enum MessageFault {
     Disconnect,
     Status(u16),
@@ -66,6 +77,7 @@ pub struct State {
     pub jtis: BTreeSet<String>,
     pub lifetime: u64,
     pub fault: Option<(String, u16, Value)>,
+    /// Per correlation token, the answers its accepted replies get instead of 202, in order.
     pub message_faults: BTreeMap<String, VecDeque<MessageFault>>,
     pub metadata: Option<Value>,
     pub hold: Option<String>,
@@ -176,7 +188,23 @@ impl Mock {
         })
     }
 
-    /// Answer the next request to `path` with `status` and `body`.
+    /// Every message `POST /messages` accepted, in order.
+    #[must_use]
+    pub fn messages(&self) -> Vec<DeviceMessage> {
+        self.state
+            .lock()
+            .map_or_else(|_| Vec::new(), |state| state.endpoint.messages.clone())
+    }
+
+    /// The accepted reply to the command whose `header.id` is `token`.
+    #[must_use]
+    pub fn reply(&self, token: &str) -> Option<DeviceMessage> {
+        self.messages()
+            .into_iter()
+            .find(|message| message.correlation_token.as_deref() == Some(token))
+    }
+
+    /// Answer every request to `path` with `status` and `body` until cleared.
     pub fn fault(&self, path: &str, status: u16, body: Value) {
         if let Ok(mut state) = self.state.lock() {
             state.fault = Some((path.into(), status, body));
@@ -274,10 +302,8 @@ fn message_status(state: &mut State, request: &Request, status: u16) -> Option<u
         return Some(status);
     }
     let fault = request
-        .json
-        .as_ref()
-        .and_then(|body| body["payload"]["requestId"].as_str())
-        .and_then(|id| state.message_faults.get_mut(id))
+        .correlation_token()
+        .and_then(|token| state.message_faults.get_mut(token))
         .and_then(VecDeque::pop_front);
     match fault {
         Some(MessageFault::Disconnect) => None,

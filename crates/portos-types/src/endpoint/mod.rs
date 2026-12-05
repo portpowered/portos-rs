@@ -40,7 +40,7 @@ pub struct FrameHeader {
     pub namespace: String,
     pub name: String,
     pub version: String,
-    /// The command id. Replies carry it as `requestId`.
+    /// The command id. Replies carry it as `context.correlationToken`.
     pub id: String,
 }
 

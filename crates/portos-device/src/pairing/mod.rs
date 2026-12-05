@@ -387,6 +387,6 @@ async fn read_json<T: serde::de::DeserializeOwned>(
 #[cfg(test)]
 mod routes_tests;
 #[cfg(test)]
-mod support;
+pub(crate) mod support;
 #[cfg(test)]
 mod tests;
