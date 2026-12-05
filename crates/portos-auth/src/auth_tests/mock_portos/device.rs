@@ -167,15 +167,17 @@ fn declares(endpoint: &EndpointState, route: &str, namespace: &str) -> Result<()
 }
 
 impl EndpointState {
-    /// Open one gateway command for its reply, as the host does before it sends
-    /// the frame: it must target a declared route that lists its interface. An
-    /// unawaited command is checked but opens nothing.
+    /// Open one gateway command frame (`{header: {namespace, name, version,
+    /// id}, body, context: {deviceId}}`) for its reply, as the host does before
+    /// it sends the frame: `context.deviceId` must be a declared route that
+    /// lists the command's interface. An unawaited command is checked but
+    /// opens nothing.
     /// # Errors
     /// The refusal Port OS answers the caller with; no frame is sent.
     pub fn open_command(&mut self, command: &Value, awaited: bool) -> Result<(), Refusal> {
         let (Some(namespace), Some(route)) = (
             command["header"]["namespace"].as_str(),
-            command["target"]["value"].as_str(),
+            command["context"]["deviceId"].as_str(),
         ) else {
             return Err((400, "a command names its namespace and target route"));
         };

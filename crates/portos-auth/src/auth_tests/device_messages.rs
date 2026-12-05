@@ -163,11 +163,13 @@ fn declaration(interfaces: &[&str]) -> Value {
     )
 }
 
-/// A gateway command to `DEVICE` with `header.id` `id`.
+/// A gateway command frame to `DEVICE` with `header.id` `id`.
 fn command(id: &str, interface: &str) -> Value {
-    let mut command = message(interface, "set-volume", None, &json!({"volume":10}));
-    command["header"]["id"] = json!(id);
-    command
+    json!({
+        "header":{"namespace":format!("{PREFIX}{interface}"),"name":"set-volume","version":"1.0","id":id},
+        "body":{"volume":10},
+        "context":{"deviceId":DEVICE},
+    })
 }
 
 async fn post_all(mock: &Mock, bearer: &str, steps: &[(&str, Value, u16)]) {
