@@ -7,7 +7,8 @@
 //! open command (the command's `header.id`), once. Without one it is a
 //! `route-discovery-report`, a `control-routes-provider/attribute-report` or an
 //! `assistant-session/session-ended` event. Reports and events must name the
-//! paired deviceId or a declared route, and every report item a declared route.
+//! paired deviceId or a declared route, and every report item a declared route;
+//! only a correlated report may list `unavailableAttributes` (403 otherwise).
 use super::EndpointState;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use portos_types::endpoint::{CAPABILITY_PREFIX, MAX_SNAPSHOT_BYTES, VERSION};
@@ -142,7 +143,8 @@ pub(super) fn decode(body: &Value) -> Result<DeviceMessage, &'static str> {
     })
 }
 
-/// Why Port OS refuses a decoded message: 404 for an unknown command or route, 400 otherwise.
+/// Why Port OS refuses a decoded message: 404 for an unknown command or route,
+/// 403 for an attribute policy refusal, 400 otherwise.
 pub(super) type Refusal = (u16, &'static str);
 
 /// Admit one decoded message; a declaration returns the route ids it declares.
@@ -184,6 +186,14 @@ pub(super) fn admit(
                     .map_err(|reason| (400, reason));
             }
             let routes = attribute_report(&message.payload, now_ms).map_err(|reason| (400, reason))?;
+            // Port OS takes unavailable attributes only on a correlated native-group read.
+            let items = message.payload["items"].as_array().into_iter().flatten();
+            if items
+                .into_iter()
+                .any(|item| item.get("unavailableAttributes").is_some())
+            {
+                return Err((403, "unavailableAttributes on an uncorrelated report"));
+            }
             if routes.iter().any(|route| !endpoint.declared_routes.contains(route)) {
                 return Err((404, "a report item names an undeclared route"));
             }

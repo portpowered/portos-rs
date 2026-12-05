@@ -132,6 +132,13 @@ fn report(level: i64, correlation: Option<&str>) -> Value {
     )
 }
 
+/// A report whose item lists the assistant session id as unavailable.
+fn with_unavailable(mut report: Value) -> Value {
+    let selection = json!({"namespace":format!("{PREFIX}assistant-session"),"name":"session-id","version":"1.0"});
+    report["payload"]["items"][0]["unavailableAttributes"] = json!([selection]);
+    report
+}
+
 fn failure() -> Value {
     json!({"error":{"type":"ENDPOINT_BUSY","family":"ENDPOINT_STATE_CONFLICT","code":"BUSY"}})
 }
@@ -162,6 +169,7 @@ async fn t3_device_messages_report_and_raise_events_only_for_declared_routes() {
     let ended = json!({"sessionId":"s-1","origin":"WAKE","reason":"USER","endedAt":NOW});
     let mut stray = report(40, None);
     stray["extra"] = json!(true);
+    let unavailable = with_unavailable(report(40, None));
     let steps = [
         ("undeclared", report(40, None), 404),
         ("declare", declaration, 202),
@@ -172,6 +180,7 @@ async fn t3_device_messages_report_and_raise_events_only_for_declared_routes() {
             202,
         ),
         ("unknown field", stray, 400),
+        ("unavailable", unavailable, 403),
         ("uncorrelated error", dispatch(None), 400),
     ];
     post_all(&mock, &bearer, &steps).await;
@@ -185,6 +194,7 @@ async fn t3_device_messages_report_and_raise_events_only_for_declared_routes() {
     let refusals = [
         "a report item names an undeclared route",
         "envelope fields",
+        "unavailableAttributes on an uncorrelated report",
         "not a route declaration, attribute report, event or correlated reply",
     ];
     assert_eq!(state.endpoint.refusals, refusals);
@@ -205,8 +215,8 @@ async fn t3_device_replies_answer_each_open_command_once_by_correlation_token() 
         ("reply", dispatch(Some("cmd-1")), 202),
         ("reply", dispatch(Some("cmd-1")), 202),
         ("again", dispatch(Some("cmd-1")), 404),
-        ("ack", report(60, Some("cmd-2")), 503),
-        ("ack", report(60, Some("cmd-2")), 202),
+        ("ack", with_unavailable(report(60, Some("cmd-2"))), 503),
+        ("ack", with_unavailable(report(60, Some("cmd-2"))), 202),
     ];
     post_all(&mock, &bearer, &steps).await;
     assert_eq!(mock.messages().len(), 2, "a retried key is accepted once");
