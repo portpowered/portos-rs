@@ -13,7 +13,9 @@
 //! deviceId or a declared route, and every report item a declared route; only
 //! a correlated report may list `unavailableAttributes` (403 otherwise). An
 //! event, like a command ([`EndpointState::open_command`]), needs a declared route that lists
-//! its interface (422 otherwise).
+//! its interface (422 otherwise). An `error-dispatch` reply is exactly
+//! `{error: {type, family, code, message, details?}}` with a non-empty code and
+//! message and a consistent type/family pair, as the host decodes it (400 otherwise).
 use super::EndpointState;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use portos_types::endpoint::{CAPABILITY_PREFIX, MAX_SNAPSHOT_BYTES, VERSION};
@@ -454,12 +456,18 @@ fn fresh(text: &str, now_ms: i64) -> Option<()> {
     ((at - now_ms).abs() <= SKEW_MS).then_some(())
 }
 
+/// An `error-dispatch` body as Port OS's host decodes it: exactly
+/// `{"error": PluginDispatchError}`, with no other key inside or beside `error`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ErrorDispatch {
     error: DispatchError,
 }
 
+/// `PluginDispatchError`: `type`, `family`, `code` and `message` required,
+/// `details` the one optional key.
+// `details` is only checked to be an object.
+#[allow(dead_code)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DispatchError {
@@ -467,17 +475,55 @@ struct DispatchError {
     kind: String,
     family: String,
     code: String,
-    message: Option<String>,
+    message: String,
+    details: Option<Map<String, Value>>,
+}
+
+/// The families an endpoint or request failure may name.
+const ENDPOINT_FAMILIES: &[&str] = &[
+    "REQUEST_INVALID",
+    "ENDPOINT_NOT_FOUND",
+    "ENDPOINT_STATE_CONFLICT",
+    "ENDPOINT_UNAVAILABLE",
+];
+
+/// The `PluginDispatchErrorFamily` values each `PluginDispatchErrorType` pairs
+/// with; an unknown type pairs with none. A provider, rate-limit or access
+/// failure names its own family (the host pairs `PROVIDER_SERVICE_UNAVAILABLE`
+/// with `PROVIDER_UNAVAILABLE`); an endpoint or request failure names an
+/// endpoint or request family.
+fn dispatch_families(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "PROVIDER_SERVICE_UNAVAILABLE" => &["PROVIDER_UNAVAILABLE"],
+        "PROVIDER_TIMEOUT" => &["PROVIDER_TIMEOUT"],
+        "PROVIDER_INTERNAL_ERROR" => &["PROVIDER_BAD_RESPONSE"],
+        "RATE_LIMIT_EXCEEDED" => &["RATE_LIMIT"],
+        "AUTHORIZATION_CREDENTIAL_INVALID" | "AUTHORIZATION_CREDENTIAL_EXPIRED" | "AUTHORIZATION_ACCESS_REVOKED" => {
+            &["AUTHENTICATION"]
+        }
+        "INSUFFICIENT_PERMISSIONS" => &["PERMISSION"],
+        "ENDPOINT_UNREACHABLE"
+        | "BRIDGE_UNREACHABLE"
+        | "CLOUD_CONTROL_DISABLED"
+        | "ENDPOINT_BUSY"
+        | "ENDPOINT_LOW_POWER"
+        | "INVALID_DIRECTIVE"
+        | "INVALID_VALUE"
+        | "VALUE_OUT_OF_RANGE"
+        | "NOT_SUPPORTED_IN_CURRENT_MODE"
+        | "MAP_NOT_ACTIVE" => ENDPOINT_FAMILIES,
+        _ => &[],
+    }
 }
 
 impl ErrorDispatch {
     fn validate(&self) -> Result<(), &'static str> {
         let error = &self.error;
-        let named = [&error.kind, &error.family, &error.code]
-            .iter()
-            .all(|text| !text.is_empty());
-        if !named || error.message.as_deref().is_some_and(str::is_empty) {
-            return Err("error-dispatch needs type, family and code");
+        if error.code.is_empty() || error.message.trim().is_empty() {
+            return Err("error-dispatch needs a non-empty code and message");
+        }
+        if !dispatch_families(&error.kind).contains(&error.family.as_str()) {
+            return Err("error-dispatch type and family are not a consistent PluginDispatchError pair");
         }
         Ok(())
     }
