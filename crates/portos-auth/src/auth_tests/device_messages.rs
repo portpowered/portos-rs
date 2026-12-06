@@ -140,11 +140,19 @@ fn with_unavailable(mut report: Value) -> Value {
 }
 
 fn failure() -> Value {
-    json!({"error":{"type":"ENDPOINT_BUSY","family":"ENDPOINT_STATE_CONFLICT","code":"BUSY"}})
+    json!({"error":{"type":"ENDPOINT_BUSY","family":"ENDPOINT_STATE_CONFLICT","code":"BUSY",
+        "message":"The device is busy; try again shortly.","details":{"providerCode":"BUSY"}}})
 }
 
 fn dispatch(correlation: Option<&str>) -> Value {
     message("control-routes-provider", "error-dispatch", correlation, &failure())
+}
+
+/// `cmd-1`'s dispatch with `change` applied to its error.
+fn refused_dispatch(change: impl FnOnce(&mut Value)) -> Value {
+    let mut body = dispatch(Some("cmd-1"));
+    change(&mut body["payload"]["error"]);
+    body
 }
 
 /// A declaration of `DEVICE` on the generic `device` profile listing
@@ -277,4 +285,60 @@ async fn t3_device_replies_answer_each_open_command_once_by_correlation_token() 
     assert_eq!(state.endpoint.refusals, ["correlationToken answers no open command"]);
     let acks = state.requests.iter().filter(|r| r.correlation_token() == Some("cmd-2"));
     assert_eq!(acks.map(|r| r.status).collect::<Vec<_>>(), [Some(503), Some(202)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn t3_an_error_dispatch_is_exactly_the_host_body() {
+    let mock = Mock::start().await;
+    let home = tempfile::tempdir().unwrap();
+    let bearer = paired(&mock, home.path()).await;
+    post_all(&mock, &bearer, &[("declare", declaration(&["speaker"]), 202)]).await;
+    let opened = mock
+        .state
+        .lock()
+        .unwrap()
+        .endpoint
+        .open_command(&command("cmd-1", "speaker"), true);
+    assert_eq!(opened, Ok(()));
+    let mut beside = dispatch(Some("cmd-1"));
+    beside["payload"]["requestId"] = json!("cmd-1");
+    let unpaired = |error: &mut Value| error["type"] = json!("PROVIDER_SERVICE_UNAVAILABLE");
+    let steps = [
+        (
+            "no message",
+            refused_dispatch(|error| drop(error.as_object_mut().unwrap().remove("message"))),
+            400,
+        ),
+        (
+            "blank message",
+            refused_dispatch(|error| error["message"] = json!(" ")),
+            400,
+        ),
+        (
+            "unknown key",
+            refused_dispatch(|error| error["sessionId"] = json!("session-1")),
+            400,
+        ),
+        ("key beside error", beside, 400),
+        ("pair", refused_dispatch(unpaired), 400),
+        (
+            "unknown type",
+            refused_dispatch(|error| error["type"] = json!("BUSY")),
+            400,
+        ),
+        ("reply", dispatch(Some("cmd-1")), 202),
+    ];
+    post_all(&mock, &bearer, &steps).await;
+    assert_eq!(mock.reply("cmd-1").unwrap().payload, failure());
+    let pair = "error-dispatch type and family are not a consistent PluginDispatchError pair";
+    let required = "error-dispatch needs a non-empty code and message";
+    let refusals = [
+        "error-dispatch",
+        required,
+        "error-dispatch",
+        "error-dispatch",
+        pair,
+        pair,
+    ];
+    assert_eq!(mock.state.lock().unwrap().endpoint.refusals, refusals);
 }
