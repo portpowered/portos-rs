@@ -1,0 +1,34 @@
+[package]
+name = "portos-codex"
+description = "Codex app-server client for Port OS harnesses: protocol types, typed calls, events and a supervised in-process or child-process generation."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# A tiny scripted app server over any byte stream, for tests.
+fake = []
+
+[dependencies]
+portos-jsonrpc = { version = "0.1.0", path = "../portos-jsonrpc" }
+portos-types = { version = "0.1.0", path = "../portos-types" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "process", "time"] }
+
+[dev-dependencies]
+portos-codex = { path = ".", features = ["fake"] }
+tokio = { version = "1", features = ["io-std", "rt", "test-util"] }
+tempfile = "3"
+
+# Spawns its own executable as the fake `codex app-server`, so it has its own main.
+[[test]]
+name = "child"
+harness = false
