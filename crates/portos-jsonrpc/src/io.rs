@@ -1,5 +1,5 @@
 //! Caller-driven asynchronous JSONL transport. No detached tasks or hidden queues.
-use crate::{Decoder, Dialect, Error, Limits, Message, RequestId, RpcState};
+use crate::{Decoder, Dialect, Error, Limits, Message, ReplyError, RequestId, RpcState};
 use serde::Serialize;
 use serde_json::Value;
 use std::{collections::VecDeque, future::pending, pin::Pin};
@@ -96,6 +96,26 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin, D: Dialect> RpcIo<R, W, D> {
         })
     }
 
+    /// Skip and count stdout lines that are not JSON objects (a child's stray
+    /// log output) instead of closing the connection. Lines over the limit
+    /// and malformed envelopes still close it. In-process transports carry
+    /// no lines, so this does nothing for them.
+    pub fn skip_non_json_lines(&mut self) {
+        if let Some(Transport::Stream { decoder, .. }) = &mut self.transport {
+            decoder.skip_non_objects();
+        }
+    }
+
+    /// How many lines [`RpcIo::skip_non_json_lines`] has skipped, while the
+    /// stream is open.
+    #[must_use]
+    pub fn skipped_lines(&self) -> u64 {
+        match &self.transport {
+            Some(Transport::Stream { decoder, .. }) => decoder.skipped(),
+            _ => 0,
+        }
+    }
+
     /// Admit a call without blocking. IO starts on the next driver poll.
     /// # Errors
     /// Reject disconnected sessions, excess admission and oversized frames.
@@ -168,9 +188,16 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin, D: Dialect> RpcIo<R, W, D> {
     /// # Errors
     /// Return the matching remote error, deadline or transport failure once.
     pub async fn wait_reply(&mut self, id: &RequestId) -> Result<Value, Error> {
+        self.wait_reply_detailed(id).await.map_err(Error::from)
+    }
+
+    /// [`RpcIo::wait_reply`], keeping the peer's error code, message and data.
+    /// # Errors
+    /// Return the matching remote error, deadline or transport failure once.
+    pub async fn wait_reply_detailed(&mut self, id: &RequestId) -> Result<Value, ReplyError> {
         loop {
             self.state.expire(self.epoch.elapsed());
-            if let Some(reply) = self.state.take_reply(id)? {
+            if let Some(reply) = self.state.take_reply_detailed(id)? {
                 self.cancel(id);
                 return reply;
             }

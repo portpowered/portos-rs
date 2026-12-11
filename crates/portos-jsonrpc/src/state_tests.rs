@@ -151,19 +151,53 @@ fn remote_error_and_disconnect_never_expose_remote_text_or_overwrite_completion(
     let mut rpc = state()?;
     let (a, _) = rpc.request("a", &(), Duration::ZERO)?;
     let (b, _) = rpc.request("b", &(), Duration::ZERO)?;
-    rpc.receive(
-        Message::Failure {
-            id: a.clone(),
-            code: -32601,
-            retryable: false,
-        },
-        Duration::ZERO,
-    )?;
+    rpc.receive(failure(&a, -32601, false), Duration::ZERO)?;
     rpc.disconnect(Error::Disconnected);
     rpc.disconnect(Error::Malformed);
     assert_eq!(rpc.take_reply(&a)?, Some(Err(Error::Remote(-32601))));
     assert_eq!(rpc.take_reply(&b)?, Some(Err(Error::Disconnected)));
     assert_eq!(rpc.notify("initialized"), Err(Error::Disconnected));
+    Ok(())
+}
+
+fn failure(id: &RequestId, code: i64, retryable: bool) -> Message {
+    Message::Failure {
+        id: id.clone(),
+        code,
+        retryable,
+        message: "sensitive text".into(),
+        data: Some(json!({"secret": 1})),
+    }
+}
+
+#[test]
+fn a_detailed_reply_keeps_the_remote_code_message_and_data() -> Result<(), Error> {
+    let mut rpc = state()?;
+    let (a, _) = rpc.request("a", &(), Duration::ZERO)?;
+    let (b, _) = rpc.request("b", &(), Duration::ZERO)?;
+    rpc.receive(failure(&a, -32603, true), Duration::ZERO)?;
+    rpc.disconnect(Error::Disconnected);
+    let Some(Err(refused)) = rpc.take_reply_detailed(&a)? else {
+        return Err(Error::Malformed);
+    };
+    assert_eq!(refused.error, Error::RemoteTransient(-32603));
+    let remote = refused.remote.clone().ok_or(Error::Malformed)?;
+    assert_eq!((remote.code, remote.message.as_str()), (-32603, "sensitive text"));
+    assert_eq!(remote.data, Some(json!({"secret": 1})));
+    assert_eq!(remote.error(), Error::RemoteTransient(-32603));
+    assert_eq!(Error::from(refused.clone()), Error::RemoteTransient(-32603));
+    assert_eq!(refused.to_string(), "JSON-RPC: RemoteTransient(-32603)");
+    // Diagnostics stay payload-free.
+    let debug = format!("{refused:?}");
+    assert!(!debug.contains("sensitive") && !debug.contains("secret"), "{debug}");
+    assert_eq!(
+        rpc.take_reply_detailed(&b)?,
+        Some(Err(ReplyError {
+            error: Error::Disconnected,
+            remote: None
+        }))
+    );
+    assert_eq!(ReplyError::from(Error::Cancelled).to_string(), "JSON-RPC: Cancelled");
     Ok(())
 }
 

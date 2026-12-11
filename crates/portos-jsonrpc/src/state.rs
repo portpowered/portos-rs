@@ -26,6 +26,8 @@ pub enum Error {
     IdExhausted,
     Remote(i64),
     RemoteTransient(i64),
+    /// The caller abandoned the operation.
+    Cancelled,
 }
 
 impl fmt::Display for Error {
@@ -34,6 +36,79 @@ impl fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+
+/// The peer's error reply: its code, message and optional data. `Debug`
+/// shows only the code, class and sizes; read the text from the fields.
+#[derive(Clone, PartialEq)]
+pub struct RemoteError {
+    pub code: i64,
+    pub message: String,
+    pub data: Option<Value>,
+    /// The dialect classed this error as transient.
+    pub retryable: bool,
+}
+
+impl RemoteError {
+    /// The payload-free classification: [`Error::Remote`] or [`Error::RemoteTransient`].
+    #[must_use]
+    pub fn error(&self) -> Error {
+        if self.retryable {
+            Error::RemoteTransient(self.code)
+        } else {
+            Error::Remote(self.code)
+        }
+    }
+}
+
+impl fmt::Debug for RemoteError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RemoteError")
+            .field("code", &self.code)
+            .field("retryable", &self.retryable)
+            .field("message_bytes", &self.message.len())
+            .field("data", &self.data.is_some())
+            .finish()
+    }
+}
+
+/// A failed reply: its classification, and the peer's error body when the
+/// peer answered with one (then `error` is [`Error::Remote`] or
+/// [`Error::RemoteTransient`] with the same code).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReplyError {
+    pub error: Error,
+    pub remote: Option<RemoteError>,
+}
+
+impl From<Error> for ReplyError {
+    fn from(error: Error) -> Self {
+        Self { error, remote: None }
+    }
+}
+
+impl From<RemoteError> for ReplyError {
+    fn from(remote: RemoteError) -> Self {
+        Self {
+            error: remote.error(),
+            remote: Some(remote),
+        }
+    }
+}
+
+impl From<ReplyError> for Error {
+    fn from(value: ReplyError) -> Self {
+        value.error
+    }
+}
+
+/// Payload-free, like [`Error`]: the peer's text stays in [`RemoteError`].
+impl fmt::Display for ReplyError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(formatter)
+    }
+}
+impl std::error::Error for ReplyError {}
 
 /// Independent bounds for frames, admitted client calls, and unsolicited events.
 #[derive(Clone, Copy)]
@@ -57,7 +132,7 @@ impl Default for Limits {
 
 struct Pending {
     deadline: Duration,
-    result: Option<Result<Value, Error>>,
+    result: Option<Result<Value, ReplyError>>,
 }
 
 /// One process generation; completed replies occupy admission until consumed.
@@ -152,13 +227,20 @@ impl<D: Dialect> RpcState<D> {
         self.expire(now);
         match message {
             Message::Response { id, result } => self.complete(&id, Ok(result)),
-            Message::Failure { id, code, retryable } => self.complete(
+            Message::Failure {
+                id,
+                code,
+                retryable,
+                message,
+                data,
+            } => self.complete(
                 &id,
-                Err(if retryable {
-                    Error::RemoteTransient(code)
-                } else {
-                    Error::Remote(code)
-                }),
+                Err(ReplyError::from(RemoteError {
+                    code,
+                    message,
+                    data,
+                    retryable,
+                })),
             ),
             event => {
                 if self.events.len() == self.limits.notifications {
@@ -178,7 +260,7 @@ impl<D: Dialect> RpcState<D> {
         Ok(())
     }
 
-    fn complete(&mut self, id: &RequestId, result: Result<Value, Error>) {
+    fn complete(&mut self, id: &RequestId, result: Result<Value, ReplyError>) {
         if let Some(pending) = self.pending.get_mut(id)
             && pending.result.is_none()
         {
@@ -190,7 +272,7 @@ impl<D: Dialect> RpcState<D> {
     pub fn expire(&mut self, now: Duration) {
         for pending in self.pending.values_mut() {
             if pending.result.is_none() && pending.deadline <= now {
-                pending.result = Some(Err(Error::Deadline));
+                pending.result = Some(Err(Error::Deadline.into()));
             }
         }
     }
@@ -208,6 +290,13 @@ impl<D: Dialect> RpcState<D> {
     /// # Errors
     /// An unknown/cancelled/already-consumed ID returns `UnknownRequest`.
     pub fn take_reply(&mut self, id: &RequestId) -> Result<Option<Result<Value, Error>>, Error> {
+        Ok(self.take_reply_detailed(id)?.map(|reply| reply.map_err(Error::from)))
+    }
+
+    /// [`RpcState::take_reply`], keeping the peer's error body.
+    /// # Errors
+    /// An unknown/cancelled/already-consumed ID returns `UnknownRequest`.
+    pub fn take_reply_detailed(&mut self, id: &RequestId) -> Result<Option<Result<Value, ReplyError>>, Error> {
         let pending = self.pending.get_mut(id).ok_or(Error::UnknownRequest)?;
         let result = pending.result.take();
         if result.is_some() {
@@ -297,7 +386,7 @@ impl<D: Dialect> RpcState<D> {
         self.server_requests.clear();
         for pending in self.pending.values_mut() {
             if pending.result.is_none() {
-                pending.result = Some(Err(reason));
+                pending.result = Some(Err(reason.into()));
             }
         }
     }

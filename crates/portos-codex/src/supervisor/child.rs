@@ -1,9 +1,10 @@
 //! A `codex app-server` child process speaking JSONL over its stdio.
-use super::{CodexIo, ProcessError};
+use super::{CodexIo, ProcessError, SpawnError};
 use crate::protocol::ClientInfo;
 use portos_jsonrpc::Limits;
 use std::{
     ffi::OsString,
+    io,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -103,9 +104,12 @@ impl ChildLauncher {
         let mut child = self
             .command(codex_home, cwd, overrides)
             .spawn()
-            .map_err(|_| ProcessError::Spawn)?;
+            .map_err(|error| ProcessError::Spawn(SpawnError::from(&error)))?;
         let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take()) else {
-            return Err(ProcessError::Spawn);
+            return Err(ProcessError::Spawn(SpawnError {
+                kind: io::ErrorKind::BrokenPipe,
+                os_code: None,
+            }));
         };
         let stderr = child.stderr.take();
         Ok(CodexChild {
@@ -130,7 +134,10 @@ impl CodexChild {
     /// The pipes were already taken, or the limits are invalid.
     pub fn take_io(&mut self, limits: Limits) -> Result<CodexIo, ProcessError> {
         let (stdout, stdin) = self.pipes.take().ok_or(ProcessError::Unavailable)?;
-        Ok(CodexIo::new(stdout, stdin, limits)?)
+        let mut io = CodexIo::new(stdout, stdin, limits)?;
+        // The app server's stdout may carry stray log lines.
+        io.skip_non_json_lines();
+        Ok(io)
     }
 
     /// The piped stderr, when [`ChildLauncher::pipe_stderr`] asked for it.

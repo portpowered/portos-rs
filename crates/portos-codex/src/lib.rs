@@ -27,5 +27,5 @@ pub use protocol::{ClientInfo, RealtimeStart, ThreadStart};
 pub use settings::{DynamicTool, ThreadSettings, direct_namespaces, external_sandbox_policy, use_external_sandbox};
 pub use supervisor::{
     ChildLauncher, CodexChild, CodexIo, ExecEnvironment, HomeMode, LocalGeneration, LocalHome, LocalIo, LocalLauncher,
-    ProcessError, Supervisor, SupervisorConfig,
+    ProcessError, SpawnError, Supervisor, SupervisorConfig,
 };

@@ -25,7 +25,7 @@ tokio = { version = "1", features = ["io-util", "macros", "process", "time"] }
 
 [dev-dependencies]
 portos-codex = { path = ".", features = ["fake"] }
-tokio = { version = "1", features = ["io-std", "rt", "test-util"] }
+tokio = { version = "1", features = ["io-std", "rt", "sync", "test-util"] }
 tempfile = "3"
 
 # Spawns its own executable as the fake `codex app-server`, so it has its own main.
