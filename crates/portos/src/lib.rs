@@ -3,7 +3,7 @@
 //! - [`generated`]: models, one method per operation (grouped as `client.<group>().<operation>(..)`),
 //!   capability message builders and error constants, all generated from the Port OS contract.
 //! - A hand-written runtime: [`Client`] with retries and `Retry-After`, [`auth`] (static
-//!   token, callback, refresh-token grant, `portos-auth` with the `auth` feature), typed
+//!   token, callback, refresh-token grant), typed
 //!   [`ApiError`], [`Pages`] for paginated operations, and the User-Agent
 //!   `portos-rust/<version> contract/<contract version>`.
 //! - Wrappers for the common tasks on [`Client`]: [`Client::query_endpoints`],
@@ -29,6 +29,7 @@ pub mod generated;
 mod pagination;
 pub mod retry;
 mod runtime;
+mod secret;
 #[cfg(test)]
 mod test_support;
 pub mod transport;

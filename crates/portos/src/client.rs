@@ -112,13 +112,6 @@ impl ClientBuilder {
         self
     }
 
-    /// A `portos_auth` sign-in (for example `portos_auth::AuthClient`).
-    #[cfg(feature = "auth")]
-    #[must_use]
-    pub fn portos_auth(self, provider: Arc<dyn portos_auth::TokenProvider>) -> Self {
-        self.token_source(crate::auth::PortosAuth(provider))
-    }
-
     #[must_use]
     pub fn retry(mut self, retry: RetryPolicy) -> Self {
         self.retry = retry;
