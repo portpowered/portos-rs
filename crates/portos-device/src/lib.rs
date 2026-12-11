@@ -15,8 +15,8 @@ pub use attempts::Attempts;
 pub use commands::{Command, CommandHandler, Receipts, Routes};
 pub use gateway::{
     CLOSE_CYCLE, CLOSE_FORBIDDEN, CLOSE_REPLACED, CLOSE_RETRY, CLOSE_UNAUTHORIZED, Delivery, Device, Ended, Failure,
-    Gateway, Job, Jobs, KEEPALIVE, LinkEvents, LinkState, Outbox, PATH_MARKER, REPLY_WINDOW, REQUEST_TIMEOUT,
-    auth_reason,
+    Gateway, Job, Jobs, KEEPALIVE, LinkEvents, LinkState, MAX_REFUSAL, Outbox, PATH_MARKER, REPLY_WINDOW,
+    REQUEST_TIMEOUT, auth_reason,
 };
 pub use pairing::{
     EndpointExchange, EndpointInstall, EndpointInstallExchange, EndpointRegistration, ExchangeError, RouteScan,
