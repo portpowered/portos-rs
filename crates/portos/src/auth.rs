@@ -4,16 +4,14 @@
 //! - [`TokenCallback`]: your own async function, asked before each request.
 //! - [`RefreshToken`]: the OAuth refresh-token grant against the contract's token URL,
 //!   caching the access token until shortly before it expires.
-//! - With the `auth` feature, any `portos_auth::TokenProvider` (such as `AuthClient`,
-//!   which signs in with the device-code grant) through [`PortosAuth`].
 //!
 //! Tokens are held in [`Secret`], which has no `Debug` or `Display`; no error message
 //! ever contains one.
+pub use crate::secret::{Clock, PausedClock, Secret, SystemClock};
 use crate::{
     Error,
     transport::{HttpRequest, Transport},
 };
-use portos_types::{Clock, Secret, SystemClock};
 use std::{
     future::Future,
     pin::Pin,
@@ -199,7 +197,7 @@ impl RefreshToken {
         if let Some(rotated) = granted.refresh_token {
             state.refresh_token = rotated;
         }
-        let now = self.clock.now().wall;
+        let now = self.clock.now();
         let expires = granted
             .expires_in
             .and_then(|seconds| now.checked_add(Duration::from_secs(seconds)));
@@ -213,7 +211,7 @@ impl TokenSource for RefreshToken {
     fn access_token<'a>(&'a self, transport: &'a dyn Transport, refused: bool) -> TokenFuture<'a> {
         Box::pin(async move {
             let mut state = self.state.lock().await;
-            let now = self.clock.now().wall;
+            let now = self.clock.now();
             if let Some((token, expires)) = &state.access {
                 let fresh = expires.is_none_or(|at| now.checked_add(EXPIRY_MARGIN).is_some_and(|soon| soon < at));
                 if fresh && !refused {
@@ -221,26 +219,6 @@ impl TokenSource for RefreshToken {
                 }
             }
             self.refresh(transport, &mut state).await
-        })
-    }
-
-    fn can_refresh(&self) -> bool {
-        true
-    }
-}
-
-/// A `portos_auth::TokenProvider` (for example `portos_auth::AuthClient`) as a token source.
-#[cfg(feature = "auth")]
-pub struct PortosAuth(pub Arc<dyn portos_auth::TokenProvider>);
-
-#[cfg(feature = "auth")]
-impl TokenSource for PortosAuth {
-    fn access_token<'a>(&'a self, _: &'a dyn Transport, _: bool) -> TokenFuture<'a> {
-        Box::pin(async move {
-            self.0
-                .access_token()
-                .await
-                .map_err(|error| Error::Auth(error.to_string()))
         })
     }
 

@@ -1,11 +1,11 @@
 use super::*;
+use crate::auth::PausedClock;
 use crate::{
     auth::RefreshToken,
     capabilities::{brightness, power},
     test_support::{FakeTransport, RecordingSleeper, client, json},
     transport::HttpResponse,
 };
-use portos_types::PausedClock;
 use serde_json::json as j;
 use std::{sync::Arc, time::Duration, time::UNIX_EPOCH};
 
@@ -143,7 +143,7 @@ async fn a_refused_token_is_refreshed_once_and_the_rotation_kept() {
         "https://auth.test/token",
         "client",
         "r1",
-        Arc::new(PausedClock::new(UNIX_EPOCH + Duration::from_secs(1_000_000))),
+        Arc::new(PausedClock(UNIX_EPOCH + Duration::from_secs(1_000_000))),
     ));
     let client = Client::builder()
         .base_url("https://api.test")

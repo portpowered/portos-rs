@@ -1,0 +1,46 @@
+name: Release portos
+
+# A portos-vX.Y.Z tag publishes the portos crate to crates.io after CI passes on the tag and the
+# tag matches the crate version. Other crates in this workspace are not published.
+on:
+  push:
+    tags: ["portos-v[0-9]+.[0-9]+.[0-9]+*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # the GitHub release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup show active-toolchain || rustup toolchain install
+      - name: Tag matches the crate version
+        run: |
+          version="$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name == "portos") | .version')"
+          if [ "portos-v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match portos version $version"
+            exit 1
+          fi
+      # Until the crates.io trusted publisher is set up, publish with the repository secret
+      # CRATES_SECRET_KEY (see RELEASING.md for the switch to OIDC).
+      - name: cargo publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_SECRET_KEY }}
+        run: cargo publish -p portos
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#portos-v}"
+          prerelease=""
+          case "$version" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "portos $version" $prerelease \
+            --notes "crates.io: \`portos = \"$version\"\` · contract: @portpowered/reference-data $(jq -r .referenceData crates/portos/contract.json)"
