@@ -1094,6 +1094,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "portos"
+version = "0.1.0"
+dependencies = [
+ "portos-auth",
+ "portos-types",
+ "rand_core 0.6.4",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "portos-auth"
 version = "0.1.0"
 dependencies = [
