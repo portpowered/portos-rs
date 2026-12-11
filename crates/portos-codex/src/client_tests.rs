@@ -37,7 +37,21 @@ fn events(seen: &mut Vec<CodexEvent>) -> impl FnMut(&mut Io, Message) + '_ {
 #[tokio::test]
 async fn calls_before_initialize_are_refused_and_initialize_sends_client_info() {
     let (mut io, _task) = connect(FakeAppServer::new());
-    assert_eq!(signed_in(&mut io).await, Err(ClientError::Rpc(Error::Remote(-32002))));
+    let refused = match signed_in(&mut io).await {
+        Err(ClientError::Refused(refused)) => refused,
+        other => unreachable!("not refused: {other:?}"),
+    };
+    assert_eq!((refused.code, refused.message.as_str()), (-32002, "Not initialized"));
+    assert_eq!(ClientError::Refused(refused.clone()).rpc(), Some(Error::Remote(-32002)));
+    assert!(
+        !format!("{refused:?}").contains("Not initialized"),
+        "Debug leaks remote text"
+    );
+    let start = RealtimeStart::new("thread-1", "v=0 offer");
+    match start_call(&mut io, &start, LONG, refuse_requests).await {
+        Err(CallError::Refused(call)) => assert_eq!(call, refused),
+        other => unreachable!("call not refused: {other:?}"),
+    }
     initialize(&mut io, &client()).await.unwrap();
     assert!(signed_in(&mut io).await.unwrap());
     let params = initialize_params(&client());
@@ -136,10 +150,12 @@ async fn failed_turns_are_typed_and_keep_the_message_out_of_debug() {
 #[tokio::test]
 async fn turn_start_failures_say_whether_the_turn_may_have_run() {
     let (mut io, _task) = connect(FakeAppServer::new());
-    assert_eq!(
-        run_turn(&mut io, "thread-1", "hi", LONG, refuse_requests).await,
-        Err(TurnError::Refused(Error::Remote(-32002)))
-    );
+    match run_turn(&mut io, "thread-1", "hi", LONG, refuse_requests).await {
+        Err(TurnError::Refused(refused)) => {
+            assert_eq!((refused.code, refused.message.as_str()), (-32002, "Not initialized"));
+        }
+        other => unreachable!("turn not refused: {other:?}"),
+    }
     let (mut io, task) = ready(FakeAppServer::new()).await;
     task.abort();
     let _ = task.await;
@@ -303,4 +319,41 @@ fn realtime_start_serializes_v3_and_v2() {
     assert_eq!(api["clientManagedHandoffs"], false);
     let start = serde_json::to_value(ThreadStart::ephemeral()).unwrap();
     assert_eq!(start, json!({"ephemeral": true}));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_turn_is_interrupted_and_frees_the_io_at_once() {
+    let (mut io, _task) = ready(FakeAppServer::new()).await;
+    let begun = tokio::time::Instant::now();
+    // Cancel once the turn is under way: its first notification (noise for
+    // another thread) reaches `aside` after `turn/start`'s reply.
+    let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+    let mut cancel = Some(cancel);
+    let aside = |io: &mut Io, message: Message| {
+        if let Some(cancel) = cancel.take() {
+            let _ = cancel.send(());
+        }
+        refuse_requests(io, message);
+    };
+    let cancelled = async {
+        let _ = cancelled.await;
+    };
+    let outcome = run_turn_until(&mut io, "thread-1", "hang", LONG, cancelled, aside).await;
+    assert_eq!(outcome, Err(TurnError::OutcomeUnknown(Error::Cancelled)));
+    stop_call(&mut io, "thread-1").await.unwrap();
+    // No wait on a timer: the paused clock never moved.
+    assert_eq!(begun.elapsed(), Duration::ZERO);
+    let mut interrupted = false;
+    while let Ok(Ok(message)) = tokio::time::timeout(Duration::from_secs(1), io.next_event()).await {
+        if let Message::Notification { method, params, .. } = message
+            && method == "turn/completed"
+        {
+            assert_eq!(params["turn"]["id"], "turn-1");
+            assert_eq!(params["turn"]["status"], "interrupted");
+            interrupted = true;
+        }
+    }
+    assert!(interrupted, "the cancelled turn was not interrupted");
+    let answer = run_turn(&mut io, "thread-1", "hi", LONG, refuse_requests).await;
+    assert_eq!(answer.unwrap(), "You said: hi");
 }

@@ -7,8 +7,7 @@ pub trait Dialect: Send + Sync + 'static {
     /// input and omits it on output.
     const VERSION: Option<&'static str>;
 
-    /// Whether a remote error is worth retrying. Only the code and message are
-    /// consulted, and neither is retained.
+    /// Whether a remote error is worth retrying, from its code and message.
     #[must_use]
     fn transient(code: i64, message: &str) -> bool {
         let _ = (code, message);
@@ -33,7 +32,7 @@ impl Dialect for Codex {
     const VERSION: Option<&'static str> = None;
 
     // OpenAI Codex rust-v0.160.0's fixed transport categories (Apache-2.0; see
-    // NOTICE); no raw text or data is retained.
+    // NOTICE).
     fn transient(code: i64, message: &str) -> bool {
         code == -32603
             && matches!(

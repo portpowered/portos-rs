@@ -11,7 +11,7 @@ use home::ReservedHome;
 pub use local::{LocalGeneration, LocalHome, LocalLauncher};
 use portos_jsonrpc::{Codex, Error, RpcIo};
 use portos_types::{Clock, SystemClock};
-use std::{collections::VecDeque, fmt, sync::Arc, time::Duration};
+use std::{collections::VecDeque, fmt, io, sync::Arc, time::Duration};
 use tokio::{
     process::{ChildStdin, ChildStdout},
     time::timeout,
@@ -24,14 +24,52 @@ pub enum ProcessError {
     PrivateHome,
     Unavailable,
     /// The child could not start.
-    Spawn,
+    Spawn(SpawnError),
     /// The child could not be killed or reaped in time.
     Reap,
     Rpc(Error),
 }
 impl fmt::Display for ProcessError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Codex process: {self:?}")
+        match self {
+            Self::Spawn(error) => write!(f, "Codex process: could not start: {error}"),
+            _ => write!(f, "Codex process: {self:?}"),
+        }
+    }
+}
+
+/// Why a child did not start: the OS error's kind and, when the OS reported
+/// it, its code, from which [`SpawnError::text`] restores the OS's message.
+/// Paths and arguments are left out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpawnError {
+    pub kind: io::ErrorKind,
+    pub os_code: Option<i32>,
+}
+
+impl SpawnError {
+    /// The OS's message for its error code, else the kind's description.
+    #[must_use]
+    pub fn text(&self) -> String {
+        self.os_code.map_or_else(
+            || self.kind.to_string(),
+            |code| io::Error::from_raw_os_error(code).to_string(),
+        )
+    }
+}
+
+impl From<&io::Error> for SpawnError {
+    fn from(error: &io::Error) -> Self {
+        Self {
+            kind: error.kind(),
+            os_code: error.raw_os_error(),
+        }
+    }
+}
+
+impl fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text())
     }
 }
 impl std::error::Error for ProcessError {}
@@ -44,6 +82,7 @@ impl From<client::ClientError> for ProcessError {
     fn from(value: client::ClientError) -> Self {
         match value {
             client::ClientError::Rpc(error) => Self::Rpc(error),
+            client::ClientError::Refused(remote) => Self::Rpc(remote.error()),
             client::ClientError::Unexpected => Self::Rpc(Error::Malformed),
         }
     }

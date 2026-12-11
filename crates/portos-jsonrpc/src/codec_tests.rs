@@ -131,3 +131,55 @@ fn strict_json_rpc_requires_the_version_member_and_codex_refuses_it() {
         Ok(Message::Failure { retryable: false, .. })
     ));
 }
+
+#[test]
+fn a_lenient_decoder_skips_and_counts_lines_that_are_not_json_objects() -> Result<(), Error> {
+    let mut decoder = Decoder::<Codex>::new(64)?;
+    decoder.skip_non_objects();
+    let mut messages = Vec::new();
+    for byte in b"WARN starting\n\n[1]\n7\n\"text\"\n{\"method\":\"ok\"}\r\n{\"id\":1,\"result\":2}\n" {
+        messages.extend(decoder.push(*byte)?);
+    }
+    assert_eq!(decoder.skipped(), 5);
+    assert!(matches!(
+        messages.as_slice(),
+        [Message::Notification { .. }, Message::Response { .. }]
+    ));
+    // An object that is not an envelope still fails, and so does an overlong line.
+    for (limit, bad, error) in [
+        (64, &b"{\"jsonrpc\":\"2.0\",\"method\":\"x\"}\n"[..], Error::Malformed),
+        (4, &b"WARN log\n"[..], Error::LineTooLong),
+    ] {
+        let mut decoder = Decoder::<Codex>::new(limit)?;
+        decoder.skip_non_objects();
+        let failed = bad.iter().map(|byte| decoder.push(*byte)).find_map(Result::err);
+        assert_eq!(failed, Some(error));
+        assert_eq!(decoder.push(b'\n').err(), Some(Error::Disconnected));
+    }
+    // Strict by default.
+    let mut decoder = Decoder::<Codex>::new(64)?;
+    let failed = b"[1]\n".iter().map(|byte| decoder.push(*byte)).find_map(Result::err);
+    assert_eq!(failed, Some(Error::Malformed));
+    Ok(())
+}
+
+#[test]
+fn a_failure_keeps_the_remote_message_and_data() -> Result<(), Error> {
+    let failure = br#"{"id":4,"error":{"code":-32600,"message":"bad input","data":{"field":"text"}}}"#;
+    let Message::Failure {
+        id,
+        code,
+        retryable,
+        message,
+        data,
+    } = decode::<Codex>(failure)?
+    else {
+        return Err(Error::Malformed);
+    };
+    assert_eq!((id, code, retryable), (crate::RequestId::Number(4), -32600, false));
+    assert_eq!(message, "bad input");
+    assert_eq!(data, Some(json!({"field": "text"})));
+    let bare = br#"{"id":4,"error":{"code":-1,"message":""}}"#;
+    assert!(matches!(decode::<Codex>(bare)?, Message::Failure { data: None, .. }));
+    Ok(())
+}

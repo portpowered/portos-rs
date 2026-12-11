@@ -10,11 +10,11 @@ use crate::protocol::{
     AccountRead, AccountReadResult, ClientInfo, LoginParams, LoginResult, RealtimeStart, ThreadId, ThreadStartResult,
     TurnInterrupt, initialize_params,
 };
-use portos_jsonrpc::{Codex, Error, Message, RequestId, RpcIo};
+use portos_jsonrpc::{Codex, Error, Message, RemoteError, ReplyError, RequestId, RpcIo};
 use portos_types::Secret;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{fmt, time::Duration};
+use std::{fmt, future::Future, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     time::timeout,
@@ -24,12 +24,27 @@ use tokio::{
 pub type CodexRpc<R, W> = RpcIo<R, W, Codex>;
 
 /// A call failed before it produced a typed result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ClientError {
-    /// Admission, transport, deadline or the app server's error reply.
+    /// Admission, transport or deadline.
     Rpc(Error),
+    /// The app server answered with an error: its code, message and data.
+    Refused(RemoteError),
     /// The reply did not have the expected shape.
     Unexpected,
+}
+
+impl ClientError {
+    /// The payload-free classification; a refusal is [`Error::Remote`] or
+    /// [`Error::RemoteTransient`].
+    #[must_use]
+    pub fn rpc(&self) -> Option<Error> {
+        match self {
+            Self::Rpc(error) => Some(*error),
+            Self::Refused(remote) => Some(remote.error()),
+            Self::Unexpected => None,
+        }
+    }
 }
 
 impl fmt::Display for ClientError {
@@ -41,6 +56,14 @@ impl std::error::Error for ClientError {}
 impl From<Error> for ClientError {
     fn from(value: Error) -> Self {
         Self::Rpc(value)
+    }
+}
+impl From<ReplyError> for ClientError {
+    fn from(value: ReplyError) -> Self {
+        match value.remote {
+            Some(remote) => Self::Refused(remote),
+            None => Self::Rpc(value.error),
+        }
     }
 }
 
@@ -64,14 +87,16 @@ impl fmt::Debug for Detail {
 
 /// Why a turn produced no answer. Only [`TurnError::NotSent`] and
 /// [`TurnError::Refused`] mean the turn certainly did not run.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum TurnError {
     /// `turn/start` was never admitted to the transport.
     NotSent(Error),
-    /// The app server answered `turn/start` with an error.
-    Refused(Error),
-    /// The connection failed after `turn/start` may have reached the app
-    /// server: the agent may or may not have acted.
+    /// The app server answered `turn/start` with an error: its code, message
+    /// and data.
+    Refused(RemoteError),
+    /// The connection failed, the deadline passed ([`Error::Deadline`]) or the
+    /// caller cancelled ([`Error::Cancelled`]) after `turn/start` may have
+    /// reached the app server: the agent may or may not have acted.
     OutcomeUnknown(Error),
     /// The turn ran and failed, with the app server's message when it gave one.
     Failed(Option<Detail>),
@@ -87,10 +112,13 @@ impl fmt::Display for TurnError {
 impl std::error::Error for TurnError {}
 
 /// Why a realtime call did not start.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum CallError {
-    /// `thread/realtime/start` failed or was refused.
+    /// `thread/realtime/start` failed: admission, transport or deadline.
     Rpc(Error),
+    /// The app server answered `thread/realtime/start` with an error: its
+    /// code, message and data.
+    Refused(RemoteError),
     /// The app server reported a realtime error before the SDP answer.
     Failed(Detail),
     /// The call closed before the SDP answer, with the server's reason.
@@ -137,7 +165,7 @@ where
     T: DeserializeOwned,
 {
     let id = io.begin_request(method, params)?;
-    let reply = io.wait_reply(&id).await?;
+    let reply = io.wait_reply_detailed(&id).await?;
     serde_json::from_value(reply).map_err(|_| ClientError::Unexpected)
 }
 
@@ -151,7 +179,7 @@ where
     W: AsyncWrite + Unpin,
 {
     let id = io.begin_request("initialize", &initialize_params(client))?;
-    io.wait_reply(&id).await?;
+    io.wait_reply_detailed(&id).await?;
     io.notify("initialized")?;
     io.flush().await?;
     Ok(())
@@ -253,11 +281,38 @@ pub async fn run_turn<R, W, F>(
     thread_id: &str,
     text: &str,
     within: Duration,
+    aside: F,
+) -> Result<String, TurnError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+    F: FnMut(&mut CodexRpc<R, W>, Message),
+{
+    run_turn_until(io, thread_id, text, within, std::future::pending(), aside).await
+}
+
+/// [`run_turn`] that the caller can abandon: when `cancel` completes first,
+/// the turn is interrupted if the app server has accepted it (`turn/interrupt`
+/// is sent, without waiting for its reply) and the result is
+/// [`TurnError::OutcomeUnknown`] with [`Error::Cancelled`]. The IO is then
+/// free at once, for example for `stop_call`; the interrupted turn's
+/// `turn/completed` reaches the caller later like any other notification.
+/// Cancelled before `turn/start`'s reply, the turn may still run.
+///
+/// # Errors
+/// As [`run_turn`].
+pub async fn run_turn_until<R, W, C, F>(
+    io: &mut CodexRpc<R, W>,
+    thread_id: &str,
+    text: &str,
+    within: Duration,
+    cancel: C,
     mut aside: F,
 ) -> Result<String, TurnError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
+    C: Future<Output = ()>,
     F: FnMut(&mut CodexRpc<R, W>, Message),
 {
     let params = json!({"threadId": thread_id, "input": [{"type": "text", "text": text}]});
@@ -268,16 +323,41 @@ where
         deltas: String::new(),
         last: None,
     };
-    let driven = timeout(within, drive_turn(io, &id, &mut answer, &mut aside)).await;
-    if let Ok(result) = driven {
-        return result;
-    }
+    let driven = tokio::select! {
+        driven = timeout(within, drive_turn(io, &id, &mut answer, &mut aside)) => Some(driven),
+        () = cancel => None,
+    };
+    let cause = match driven {
+        Some(Ok(result)) => return result,
+        Some(Err(_)) => Error::Deadline,
+        None => Error::Cancelled,
+    };
     io.cancel(&id);
     if let Some(turn_id) = answer.turn_id {
-        // Best effort: the deadline's outcome stays unknown either way.
-        let _ = interrupt_turn(io, thread_id, &turn_id).await;
+        // Best effort: the outcome stays unknown either way.
+        let _ = if cause == Error::Cancelled {
+            send_interrupt(io, thread_id, &turn_id).await
+        } else {
+            interrupt_turn(io, thread_id, &turn_id).await
+        };
     }
-    Err(TurnError::OutcomeUnknown(Error::Deadline))
+    Err(TurnError::OutcomeUnknown(cause))
+}
+
+/// Write `turn/interrupt` out and stop waiting for its reply.
+async fn send_interrupt<R, W>(io: &mut CodexRpc<R, W>, thread_id: &str, turn_id: &str) -> Result<(), ClientError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let params = TurnInterrupt {
+        thread_id: thread_id.to_owned(),
+        turn_id: turn_id.to_owned(),
+    };
+    let id = io.begin_request("turn/interrupt", &params)?;
+    let flushed = io.flush().await;
+    io.cancel(&id);
+    Ok(flushed?)
 }
 
 async fn drive_turn<R, W, F>(
@@ -291,9 +371,9 @@ where
     W: AsyncWrite + Unpin,
     F: FnMut(&mut CodexRpc<R, W>, Message),
 {
-    let reply = io.wait_reply(id).await.map_err(|error| match error {
-        Error::Remote(_) | Error::RemoteTransient(_) => TurnError::Refused(error),
-        _ => TurnError::OutcomeUnknown(error),
+    let reply = io.wait_reply_detailed(id).await.map_err(|error| match error.remote {
+        Some(remote) => TurnError::Refused(remote),
+        None => TurnError::OutcomeUnknown(error.error),
     })?;
     answer.turn_id = reply.pointer("/turn/id").and_then(Value::as_str).map(str::to_owned);
     loop {
@@ -321,7 +401,7 @@ where
         turn_id: turn_id.to_owned(),
     };
     let id = io.begin_request("turn/interrupt", &params)?;
-    io.wait_reply(&id).await?;
+    io.wait_reply_detailed(&id).await?;
     Ok(())
 }
 
@@ -410,7 +490,10 @@ where
         started: false,
     };
     let driven = timeout(within, async {
-        io.wait_reply(&id).await.map_err(CallError::Rpc)?;
+        io.wait_reply_detailed(&id).await.map_err(|error| match error.remote {
+            Some(remote) => CallError::Refused(remote),
+            None => CallError::Rpc(error.error),
+        })?;
         loop {
             let message = io.next_event().await.map_err(CallError::Rpc)?;
             match answer.observe(message) {
@@ -480,7 +563,7 @@ where
         thread_id: thread_id.to_owned(),
     };
     let id = io.begin_request("thread/realtime/stop", &params)?;
-    io.wait_reply(&id).await?;
+    io.wait_reply_detailed(&id).await?;
     Ok(())
 }
 

@@ -223,7 +223,25 @@ async fn a_missing_program_is_a_spawn_error_and_keeps_the_home() {
     let config = SupervisorConfig::new(parent.path().join("home"));
     let launcher = ChildLauncher::new(parent.path().join("no-codex"), ClientInfo::new("t", "T", "0"));
     let mut owner = Supervisor::new_child(config, launcher).unwrap();
-    assert_eq!(owner.start().await, Err(ProcessError::Spawn));
+    let error = match owner.start().await {
+        Err(ProcessError::Spawn(error)) => error,
+        other => unreachable!("not a spawn error: {other:?}"),
+    };
+    // The OS's own error: its kind, code and text.
+    assert_eq!(error.kind, io::ErrorKind::NotFound);
+    let os = io::Error::from_raw_os_error(error.os_code.unwrap());
+    assert_eq!(os.kind(), io::ErrorKind::NotFound);
+    assert_eq!(error.text(), os.to_string());
+    let shown = ProcessError::Spawn(error).to_string();
+    assert_eq!(shown, format!("Codex process: could not start: {os}"));
+    assert!(!shown.contains("no-codex"), "the path leaked: {shown}");
     assert_eq!(owner.pid(), None);
     assert!(owner.home().join("work").is_dir());
+}
+
+#[test]
+fn a_spawn_error_without_an_os_code_reads_as_its_kind() {
+    let error = SpawnError::from(&io::Error::other("custom"));
+    assert_eq!((error.kind, error.os_code), (io::ErrorKind::Other, None));
+    assert_eq!(error.text(), io::ErrorKind::Other.to_string());
 }

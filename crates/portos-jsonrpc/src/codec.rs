@@ -1,6 +1,7 @@
 //! Bounded JSONL framing. Limits exclude LF and include any CR before LF.
-use crate::{Dialect, Error, Message, decode};
+use crate::{Dialect, Error, Message, decode, decode_value};
 use serde::Serialize;
+use serde_json::Value;
 use std::{
     io::{self, Write},
     marker::PhantomData,
@@ -11,6 +12,8 @@ pub struct Decoder<D> {
     bytes: Vec<u8>,
     limit: usize,
     failed: bool,
+    skip_non_objects: bool,
+    skipped: u64,
     dialect: PhantomData<D>,
 }
 
@@ -25,8 +28,23 @@ impl<D: Dialect> Decoder<D> {
             bytes: Vec::new(),
             limit,
             failed: false,
+            skip_non_objects: false,
+            skipped: 0,
             dialect: PhantomData,
         })
+    }
+
+    /// Skip (and count) complete lines that are not JSON objects, such as a
+    /// child process's log output on stdout, instead of failing. A JSON object
+    /// that is not a valid envelope, and a line over the limit, still fail.
+    pub fn skip_non_objects(&mut self) {
+        self.skip_non_objects = true;
+    }
+
+    /// How many lines [`Decoder::skip_non_objects`] has skipped.
+    #[must_use]
+    pub fn skipped(&self) -> u64 {
+        self.skipped
     }
 
     /// Feed one byte. A complete physical line produces one decoded message.
@@ -37,7 +55,7 @@ impl<D: Dialect> Decoder<D> {
             return Err(Error::Disconnected);
         }
         let result = if byte == b'\n' {
-            let result = decode::<D>(&self.bytes).map(Some);
+            let result = self.line();
             self.bytes.clear();
             result
         } else if self.bytes.len() == self.limit {
@@ -51,6 +69,17 @@ impl<D: Dialect> Decoder<D> {
             self.bytes.clear();
         }
         result
+    }
+
+    fn line(&mut self) -> Result<Option<Message>, Error> {
+        if !self.skip_non_objects {
+            return decode::<D>(&self.bytes).map(Some);
+        }
+        if let Ok(value @ Value::Object(_)) = serde_json::from_slice::<Value>(&self.bytes) {
+            return decode_value::<D>(value).map(Some);
+        }
+        self.skipped = self.skipped.saturating_add(1);
+        Ok(None)
     }
 
     /// EOF is a connection failure, including when a partial line remains.

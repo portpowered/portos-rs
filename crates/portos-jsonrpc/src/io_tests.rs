@@ -410,3 +410,38 @@ async fn expired_output_closes_before_sending_a_queued_notification() -> Result<
     assert_eq!(io.begin_request("late", &()).err(), Some(RpcError::Deadline));
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_keeps_remote_error_text_and_can_skip_non_json_lines() -> Result<(), Box<dyn Error>> {
+    let (mut io, mut peer) = session(4096, Limits::default())?;
+    io.skip_non_json_lines();
+    let a = io.begin_request("a", &())?;
+    let b = io.begin_request("b", &())?;
+    peer.write_all(b"2025 WARN log line\n[]\n").await?;
+    peer.write_all(b"{\"id\":1,\"error\":{\"code\":-32600,\"message\":\"bad input\",\"data\":[1]}}\n")
+        .await?;
+    peer.write_all(b"{\"id\":2,\"result\":\"ok\"}\n").await?;
+    let refused = io.wait_reply_detailed(&a).await.err().ok_or("expected a refusal")?;
+    assert_eq!(refused.error, RpcError::Remote(-32600));
+    let remote = refused.remote.ok_or("expected the remote body")?;
+    assert_eq!((remote.message.as_str(), remote.data), ("bad input", Some(json!([1]))));
+    assert_eq!(io.wait_reply(&b).await?, json!("ok"));
+    assert_eq!(io.skipped_lines(), 2);
+    // A line over the limit still closes the connection.
+    let limits = Limits {
+        line_bytes: 48,
+        ..Limits::default()
+    };
+    let (mut io, mut peer) = session(4096, limits)?;
+    io.skip_non_json_lines();
+    let id = io.begin_request("a", &())?;
+    peer.write_all(b"a log line well over the forty-eight byte line limit\n")
+        .await?;
+    assert_eq!(io.wait_reply(&id).await, Err(RpcError::LineTooLong));
+    // Strict by default.
+    let (mut io, mut peer) = session(4096, Limits::default())?;
+    let id = io.begin_request("a", &())?;
+    peer.write_all(b"WARN\n").await?;
+    assert_eq!(io.wait_reply(&id).await, Err(RpcError::Malformed));
+    Ok(())
+}

@@ -7,8 +7,12 @@ use portos_codex::{
 };
 use portos_jsonrpc::Limits;
 use std::{error::Error, path::Path, time::Duration};
+use tokio::io::AsyncWriteExt;
 
 type Outcome = Result<(), Box<dyn Error>>;
+
+/// Lines that are not JSON objects, written before the fake serves.
+const NOISE: &str = "WARN codex: starting\n\n[1, 2]\n\"text\"\n";
 
 fn main() -> Outcome {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -33,7 +37,11 @@ async fn serve() -> Outcome {
     } else {
         FakeAppServer::new()
     };
-    server.serve(tokio::io::stdin(), tokio::io::stdout()).await?;
+    // A real app server may log to stdout; the client skips such lines.
+    let mut stdout = tokio::io::stdout();
+    stdout.write_all(NOISE.as_bytes()).await?;
+    stdout.flush().await?;
+    server.serve(tokio::io::stdin(), stdout).await?;
     Ok(())
 }
 
@@ -56,6 +64,7 @@ async fn launcher_spawns_app_server_with_home_and_cwd() -> Outcome {
     let mut io = child.take_io(Limits::default())?;
     check(child.take_io(Limits::default()).is_err(), "pipes taken twice")?;
     client::initialize(&mut io, launcher.client()).await?;
+    check(io.skipped_lines() == 4, "non-JSON lines skipped")?;
     check(!client::signed_in(&mut io).await?, "signed in")?;
     let login = client::start_device_login(&mut io).await?;
     check(login.code.expose() == "FAKE-CODE", "device code")?;

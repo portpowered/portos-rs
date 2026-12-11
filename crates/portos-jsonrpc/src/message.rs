@@ -1,5 +1,6 @@
 //! Envelope projection. Payload-bearing types deliberately do not implement
-//! Debug or Display, and remote error text is never retained.
+//! Debug or Display. A remote error's text and data are kept for the caller
+//! (see [`crate::RemoteError`]) but never appear in diagnostics.
 use crate::{Dialect, Error};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -34,6 +35,10 @@ pub enum Message {
         code: i64,
         /// The dialect classed this error as transient.
         retryable: bool,
+        /// The error's `message` member.
+        message: String,
+        /// The error's optional `data` member.
+        data: Option<Value>,
     },
 }
 
@@ -88,7 +93,13 @@ pub fn decode_value<D: Dialect>(value: Value) -> Result<Message, Error> {
             let code = error.get("code").and_then(Value::as_i64).ok_or(Error::Malformed)?;
             let message = error.get("message").and_then(Value::as_str).ok_or(Error::Malformed)?;
             let retryable = D::transient(code, message);
-            Ok(Message::Failure { id, code, retryable })
+            Ok(Message::Failure {
+                id,
+                code,
+                retryable,
+                message: message.to_owned(),
+                data: error.get("data").cloned(),
+            })
         }
         _ => Err(Error::Malformed),
     }
