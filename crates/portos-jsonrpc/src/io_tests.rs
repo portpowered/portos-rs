@@ -445,3 +445,15 @@ async fn a_stream_keeps_remote_error_text_and_can_skip_non_json_lines() -> Resul
     assert_eq!(io.wait_reply(&id).await, Err(RpcError::Malformed));
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_glued_to_log_output_closes_the_stream_instead_of_waiting() -> Result<(), Box<dyn Error>> {
+    let (mut io, mut peer) = session(4096, Limits::default())?;
+    io.skip_non_json_lines();
+    let id = io.begin_request("a", &())?;
+    peer.write_all(b"WARN slow start{\"id\":1,\"result\":\"ok\"}\n").await?;
+    let begun = tokio::time::Instant::now();
+    assert_eq!(io.wait_reply(&id).await, Err(RpcError::Malformed));
+    assert_eq!(begun.elapsed(), Duration::ZERO, "waited for a deadline");
+    Ok(())
+}

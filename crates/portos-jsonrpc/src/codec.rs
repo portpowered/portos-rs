@@ -78,6 +78,11 @@ impl<D: Dialect> Decoder<D> {
         if let Ok(value @ Value::Object(_)) = serde_json::from_slice::<Value>(&self.bytes) {
             return decode_value::<D>(value).map(Some);
         }
+        // An envelope glued to log output would otherwise vanish and leave
+        // its caller waiting for a deadline.
+        if ENVELOPE_KEYS.iter().any(|key| contains(&self.bytes, key)) {
+            return Err(Error::Malformed);
+        }
         self.skipped = self.skipped.saturating_add(1);
         Ok(None)
     }
@@ -88,6 +93,13 @@ impl<D: Dialect> Decoder<D> {
         self.bytes.clear();
         Error::Disconnected
     }
+}
+
+/// Member names that mark a skipped line as a damaged envelope, not log output.
+const ENVELOPE_KEYS: [&[u8]; 3] = [br#""jsonrpc""#, br#""id""#, br#""method""#];
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|window| window == needle)
 }
 
 struct LimitedWriter {

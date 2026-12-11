@@ -183,3 +183,23 @@ fn a_failure_keeps_the_remote_message_and_data() -> Result<(), Error> {
     assert!(matches!(decode::<Codex>(bare)?, Message::Failure { data: None, .. }));
     Ok(())
 }
+
+#[test]
+fn a_lenient_decoder_closes_on_an_envelope_glued_to_log_output() -> Result<(), Error> {
+    for line in [
+        &br#"WARN {"id":1,"result":2}"#[..],
+        br#"log: {"method":"turn/completed","params":{}}"#,
+        br#"{"jsonrpc":"2.0","id":1,"result":2"#,
+        br#"[{"id":1}]"#,
+    ] {
+        let mut decoder = Decoder::<Codex>::new(64)?;
+        decoder.skip_non_objects();
+        for byte in line {
+            assert!(decoder.push(*byte)?.is_none());
+        }
+        assert_eq!(decoder.push(b'\n').err(), Some(Error::Malformed));
+        assert_eq!(decoder.push(b'\n').err(), Some(Error::Disconnected));
+        assert_eq!(decoder.skipped(), 0);
+    }
+    Ok(())
+}

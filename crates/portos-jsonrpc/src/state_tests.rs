@@ -186,7 +186,7 @@ fn a_detailed_reply_keeps_the_remote_code_message_and_data() -> Result<(), Error
     assert_eq!(remote.data, Some(json!({"secret": 1})));
     assert_eq!(remote.error(), Error::RemoteTransient(-32603));
     assert_eq!(Error::from(refused.clone()), Error::RemoteTransient(-32603));
-    assert_eq!(refused.to_string(), "JSON-RPC: error -32603: sensitive text");
+    assert_eq!(refused.to_string(), "JSON-RPC: RemoteTransient(-32603)");
     // Diagnostics stay payload-free.
     let debug = format!("{refused:?}");
     assert!(!debug.contains("sensitive") && !debug.contains("secret"), "{debug}");

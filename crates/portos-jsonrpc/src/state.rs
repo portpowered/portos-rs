@@ -102,12 +102,10 @@ impl From<ReplyError> for Error {
     }
 }
 
+/// Payload-free, like [`Error`]: the peer's text stays in [`RemoteError`].
 impl fmt::Display for ReplyError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.remote {
-            Some(remote) => write!(formatter, "JSON-RPC: error {}: {}", remote.code, remote.message),
-            None => self.error.fmt(formatter),
-        }
+        self.error.fmt(formatter)
     }
 }
 impl std::error::Error for ReplyError {}
