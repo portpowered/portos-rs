@@ -96,7 +96,7 @@ pub type LocalIo = CodexIo;
 
 enum Launcher {
     Local(Box<dyn LocalLauncher>),
-    Child(ChildLauncher),
+    Child(Box<ChildLauncher>),
 }
 
 enum Generation {
@@ -132,7 +132,7 @@ impl Supervisor {
     /// # Errors
     /// As [`Supervisor::new_local`].
     pub fn new_child(config: SupervisorConfig, launcher: ChildLauncher) -> Result<Self, ProcessError> {
-        Self::prepare(config, Launcher::Child(launcher))
+        Self::prepare(config, Launcher::Child(Box::new(launcher)))
     }
 
     fn prepare(config: SupervisorConfig, launcher: Launcher) -> Result<Self, ProcessError> {
@@ -188,9 +188,11 @@ impl Supervisor {
     }
 
     async fn launch(&mut self) -> Result<(), ProcessError> {
+        // The child path is boxed so an in-process owner's futures, which
+        // callers hold inline, stay the size of the in-process path alone.
         let io = match &self.launcher {
             Launcher::Local(_) => self.launch_local().await,
-            Launcher::Child(_) => self.launch_child().await,
+            Launcher::Child(_) => Box::pin(self.launch_child()).await,
         };
         let io = match io {
             Ok(io) => io,
@@ -278,7 +280,7 @@ impl Supervisor {
                 result?;
             }
             Some(Generation::Child(child)) => {
-                child.shutdown(self.config.request_timeout).await?;
+                Box::pin(child.shutdown(self.config.request_timeout)).await?;
                 self.generation.take();
             }
             None => {}
