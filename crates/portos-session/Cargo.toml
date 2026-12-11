@@ -1,6 +1,6 @@
 [package]
 name = "portos-session"
-description = "Voice and assistant session vocabulary for Port OS harnesses: the in-process session model, its events, changes and commands, the assistant state a device reports and the assistant-session interface messages."
+description = "Voice and assistant session vocabulary for Port OS harnesses: the in-process session model, its events, changes and commands, the session and delegation reducers, the assistant state a device reports and the assistant-session interface messages."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,5 +12,9 @@ publish = false
 workspace = true
 
 [dependencies]
+portos-types = { version = "0.1.0", path = "../portos-types" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["time"] }

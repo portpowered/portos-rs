@@ -1,0 +1,18 @@
+[package]
+name = "portos-cron"
+description = "Timers, schedules, loops and watches for Port OS harnesses: armed entries, cron expressions, due and missed occurrences, presence watches and the durable v1 snapshot behind a store trait."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+portos-timers = { version = "0.1.0", path = "../portos-timers" }
+jiff = { version = "0.2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
