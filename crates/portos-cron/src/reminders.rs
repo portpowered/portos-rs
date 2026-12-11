@@ -50,7 +50,7 @@ impl Armed {
         Ok(())
     }
 
-    fn reschedule(&mut self, due: Timestamp) -> Result<(), CronError> {
+    pub(super) fn reschedule(&mut self, due: Timestamp) -> Result<(), CronError> {
         match &mut self.entry.kind {
             Kind::At(at) => *at = due,
             Kind::Cron { until, .. } | Kind::Every { until, .. } => {

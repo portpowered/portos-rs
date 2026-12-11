@@ -1,9 +1,14 @@
 //! Private v1 snapshot of the durable entries, and the [`Store`] that publishes it.
-//! Older rows default to revision 1 and seed the sequence from their IDs.
+//! Older rows default to revision 1 and seed the sequence from their IDs. A row
+//! carries a claim only while one is in flight or retried, so a snapshot without
+//! claims is byte-identical to one written before claims existed.
 //!
 //! The harness owns where the bytes live: a [`Store`] reads the last published
 //! snapshot and publishes a new one whole, so a failed write keeps the last good one.
-use super::{Arm, Armed, ArmedBy, CronError, CronExpr, Entry, Kind, Scope, Snapshot, entry::named_zone};
+use super::{
+    Arm, Armed, ArmedBy, CronError, CronExpr, Entry, Kind, Scope, Snapshot,
+    entry::{Claim, named_zone},
+};
 use jiff::{Timestamp, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -36,6 +41,31 @@ struct Record {
     fires: u32,
     #[serde(default = "initial_revision")]
     revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claim: Option<StoredClaim>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredClaim {
+    attempt: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    since: Option<Timestamp>,
+}
+
+impl StoredClaim {
+    /// A claim still in flight at load is due again once, as its next attempt.
+    fn recover(self) -> Result<Claim, CronError> {
+        if self.attempt == 0 {
+            return Err(CronError::Store);
+        }
+        let attempt = if self.since.is_some() {
+            self.attempt.saturating_add(1)
+        } else {
+            self.attempt
+        };
+        Ok(Claim { attempt, since: None })
+    }
 }
 
 const fn initial_revision() -> u64 {
@@ -165,6 +195,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Snapshot, CronError> {
             next: row.next_due,
             fires: row.fires,
             revision: row.revision,
+            claim: row.claim.map(StoredClaim::recover).transpose()?,
         };
         snapshot.next_id = snapshot.next_id.max(sequence);
         if snapshot.entries.insert(row.id, armed).is_some() {
@@ -193,6 +224,10 @@ pub(super) fn encode(snapshot: &Snapshot) -> Result<Vec<u8>, CronError> {
                 next_due: armed.next,
                 fires: armed.fires,
                 revision: armed.revision,
+                claim: armed.claim.map(|claim| StoredClaim {
+                    attempt: claim.attempt,
+                    since: claim.since,
+                }),
             })
         })
         .collect::<Result<_, CronError>>()?;
