@@ -59,7 +59,8 @@ pub enum EndedReason {
 }
 
 /// Whether `id` can name a session: not blank, and at most `max_chars`
-/// characters. Each plugin contract sets its own limit (Echo's is 128).
+/// characters. The assistant-session interface allows
+/// [`MAX_SESSION_ID`](crate::MAX_SESSION_ID); a plugin may set a lower limit.
 #[must_use]
 pub fn valid_session_id(id: &str, max_chars: usize) -> bool {
     !id.trim().is_empty() && id.chars().count() <= max_chars

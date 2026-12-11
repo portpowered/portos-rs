@@ -1,4 +1,5 @@
 use super::*;
+use serde::Serialize;
 use serde_json::{Value, json, to_value};
 
 const NAMESPACE: &str = "port1/systems/zero/plugins/synthetic";
@@ -115,4 +116,56 @@ fn route_pages_read_the_nested_cursor_and_match_device_and_link() {
 #[test]
 fn endpoint_scopes_are_the_rest_scopes() {
     assert_eq!(ENDPOINT_SCOPES, ["message:send", "endpoint:write", "endpoint:read"]);
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SyntheticConfiguration {
+    max_items: u8,
+}
+
+impl InterfaceConfiguration for SyntheticConfiguration {
+    fn within_bounds(&self) -> bool {
+        self.max_items > 0
+    }
+}
+
+#[test]
+fn route_interfaces_name_the_canonical_namespace_and_omit_no_configuration() {
+    for (name, expected) in [
+        (SNAPSHOT, "snapshot"),
+        (SPEAKER, "speaker"),
+        (ASSISTANT_SESSION, "assistant-session"),
+        (REMINDERS_PROVIDER, "reminders-provider"),
+        (CONNECTIVITY, "connectivity"),
+    ] {
+        assert_eq!(name, expected);
+    }
+    let plain = RouteInterface::<SyntheticConfiguration>::new(SPEAKER, None);
+    assert_eq!(
+        to_value(&plain).unwrap(),
+        json!({"name":"port1/systems/zero/capability-interfaces/speaker","version":"1.0"})
+    );
+    let configured = RouteInterface::new("synthetic", Some(SyntheticConfiguration { max_items: 3 }));
+    assert_eq!(
+        to_value(&configured).unwrap(),
+        json!({"name":format!("{CAPABILITY_PREFIX}synthetic"),"version":"1.0","configuration":{"maxItems":3}})
+    );
+}
+
+#[test]
+fn interfaces_are_listed_once_with_each_configuration_inside_its_bounds() {
+    let snapshot = RouteInterface::new(SNAPSHOT, None);
+    let good = RouteInterface::new("synthetic", Some(SyntheticConfiguration { max_items: 1 }));
+    let bad = RouteInterface::new("synthetic", Some(SyntheticConfiguration { max_items: 0 }));
+    assert!(interfaces_within_bounds(&[snapshot.clone(), good.clone()]));
+    assert!(interfaces_within_bounds::<SyntheticConfiguration>(&[]));
+    assert!(
+        !interfaces_within_bounds(&[snapshot.clone(), bad]),
+        "a configuration out of bounds"
+    );
+    assert!(
+        !interfaces_within_bounds(&[snapshot.clone(), good, snapshot]),
+        "an interface twice"
+    );
 }

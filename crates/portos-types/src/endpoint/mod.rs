@@ -4,15 +4,25 @@
 //! says goes to `POST /messages` as an [`Uplink`] whose payload is the plugin's
 //! own strict report type: Port OS refuses unknown fields with 400.
 //!
+//! A route declares the capability interfaces it answers as
+//! [`RouteInterface`]s; [`reminders`] holds the reminders-provider messages.
+//!
 //! Plugin-specific values (the plugin id, the report namespace, the report
-//! payload and the device identity a plugin authenticates with) belong to each
-//! device and are passed in by the caller.
+//! payload, the device identity a plugin authenticates with and each
+//! interface's configuration) belong to each device and are passed in by the
+//! caller.
 
 use serde::{Deserialize, Serialize};
 
 mod install;
+mod interface;
+pub mod reminders;
 mod routes;
 pub use install::{DeviceIdentity, InstallRequest, InstallResult};
+pub use interface::{
+    ASSISTANT_SESSION, CONNECTIVITY, InterfaceConfiguration, REMINDERS_PROVIDER, RouteInterface, SNAPSHOT, SPEAKER,
+    interfaces_within_bounds,
+};
 pub use routes::{RoutePage, RouteRecord};
 
 /// The report name every device plugin accepts.

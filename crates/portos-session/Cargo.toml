@@ -1,6 +1,6 @@
 [package]
 name = "portos-session"
-description = "Voice and assistant session vocabulary for Port OS harnesses: the in-process session model, its events, changes and commands, and the assistant state a device reports."
+description = "Voice and assistant session vocabulary for Port OS harnesses: the in-process session model, its events, changes and commands, the assistant state a device reports and the assistant-session interface messages."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,6 +13,4 @@ workspace = true
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-
-[dev-dependencies]
 serde_json = "1"
