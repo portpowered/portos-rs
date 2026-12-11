@@ -4,10 +4,13 @@
 //! supplies the wall clock at each operation and a [`Store`] for the durable
 //! entries. It runs no task and reads no clock: the harness polls
 //! [`Cron::next_due`], posts each [`Due`] into its loop, and projects the
-//! deadline into the `portos-timers` reducer.
+//! deadline into the `portos-timers` reducer. An owner whose delivery can fail
+//! claims each due entry instead ([`Cron::try_claim_due`]) and settles the claim
+//! once it knows the outcome, so a durable occurrence survives a failed delivery.
 //!
 //! Ported from Echo's `echo-svc-cron` (portos-echo e96d9776). The snapshot
 //! format is unchanged, so a store Echo wrote loads here and the other way round.
+mod claim;
 mod cron_expr;
 mod entry;
 pub mod presence;
@@ -15,6 +18,7 @@ mod reminders;
 mod store;
 mod watch;
 
+pub use claim::Claimed;
 pub use cron_expr::CronExpr;
 pub use entry::{Arm, ArmedBy, Due, Entry, EntryEdit, EntryView, Kind, Missed, Scope};
 pub use portos_timers::WakeId;
@@ -54,6 +58,12 @@ pub enum CronError {
     Unavailable,
     Stale,
     Store,
+}
+
+/// How a due entry settles: missed after a late restart, or due with its fire time.
+enum Fire {
+    Missed(Duration),
+    Due(Timestamp),
 }
 
 #[derive(Clone, Default)]
@@ -151,6 +161,7 @@ impl<S: Store> Cron<S> {
                 next,
                 fires: 0,
                 revision: 1,
+                claim: None,
             },
         );
         self.commit(snapshot, scope == Scope::Durable)?;
@@ -232,7 +243,12 @@ impl<S: Store> Cron<S> {
 
     #[must_use]
     pub fn next_due(&self) -> Option<Timestamp> {
-        self.snapshot.entries.values().map(|armed| armed.next).min()
+        self.snapshot
+            .entries
+            .values()
+            .filter(|armed| armed.in_flight().is_none())
+            .map(|armed| armed.next)
+            .min()
     }
 
     /// Settle due entries before releasing their prompts to the caller.
@@ -253,43 +269,51 @@ impl<S: Store> Cron<S> {
     }
 
     fn settle(&mut self, now: Timestamp, misses_only: bool) -> Result<(Vec<Due>, Vec<Missed>), CronError> {
+        if self.next_due().is_none_or(|next| next > now) {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut snapshot = self.snapshot.clone();
+        let (due, missed, changed_durable) = self.sweep(&mut snapshot, now, misses_only)?;
+        self.commit(snapshot, changed_durable)?;
+        Ok((due, missed))
+    }
+
+    /// Fire or miss every due entry of `snapshot`, or only the misses, and
+    /// report whether a durable entry changed.
+    fn sweep(
+        &self,
+        snapshot: &mut Snapshot,
+        now: Timestamp,
+        misses_only: bool,
+    ) -> Result<(Vec<Due>, Vec<Missed>, bool), CronError> {
         let mut due = Vec::new();
         let mut missed = Vec::new();
         let mut changed_durable = false;
-        if self.next_due().is_none_or(|next| next > now) {
-            return Ok((due, missed));
-        }
-        let mut snapshot = self.snapshot.clone();
         snapshot.entries.retain(|id, armed| {
-            if now < armed.next {
+            let Some(fire) = self.fire(armed, now) else {
+                return true;
+            };
+            if misses_only && matches!(fire, Fire::Due(_)) {
                 return true;
             }
-            let durable = armed.entry.scope == Scope::Durable;
-            let restarted_at = self.recovery_at.filter(|at| durable && *at >= armed.next);
-            let late = restarted_at.map(|at| at.duration_since(armed.next).unsigned_abs());
-            if misses_only && late.is_none_or(|late| late < self.limits.missed_grace) {
-                return true;
-            }
-            changed_durable |= durable;
+            changed_durable |= armed.entry.scope == Scope::Durable;
             let id = WakeId(id.clone());
-            let fired = if let Some(late) = late.filter(|late| *late >= self.limits.missed_grace) {
-                missed.push(Missed {
-                    id,
-                    kind: armed.entry.kind.name(),
-                    late_seconds: late.as_secs(),
-                });
-                false
-            } else {
-                armed.coalesce_loop(now);
-                due.push(Due::from_armed(id, armed, restarted_at.unwrap_or(now)));
-                true
+            let fired = match fire {
+                Fire::Missed(late) => {
+                    missed.push(Missed {
+                        id,
+                        kind: armed.entry.kind.name(),
+                        late_seconds: late.as_secs(),
+                    });
+                    false
+                }
+                Fire::Due(fired_at) => {
+                    armed.coalesce_loop(now);
+                    due.push(Due::from_armed(id, armed, fired_at));
+                    true
+                }
             };
-            let base = if !durable && matches!(armed.entry.kind, Kind::Every { .. }) {
-                armed.next
-            } else {
-                now
-            };
-            armed.advance(base, fired)
+            armed.advance(armed.advance_base(now), fired)
         });
         due.sort_by_key(|due| due.at);
         if changed_durable {
@@ -304,8 +328,21 @@ impl<S: Store> Cron<S> {
                 }
             }
         }
-        self.commit(snapshot, changed_durable)?;
-        Ok((due, missed))
+        Ok((due, missed, changed_durable))
+    }
+
+    /// Classify a due entry under the restart lateness rules; `None` while it
+    /// is not yet due or is claimed.
+    fn fire(&self, armed: &Armed, now: Timestamp) -> Option<Fire> {
+        if now < armed.next || armed.in_flight().is_some() {
+            return None;
+        }
+        let durable = armed.entry.scope == Scope::Durable;
+        let restarted_at = self.recovery_at.filter(|at| durable && *at >= armed.next);
+        match restarted_at.map(|at| at.duration_since(armed.next).unsigned_abs()) {
+            Some(late) if late >= self.limits.missed_grace => Some(Fire::Missed(late)),
+            _ => Some(Fire::Due(restarted_at.unwrap_or(now))),
+        }
     }
 
     fn commit(&mut self, snapshot: Snapshot, durable: bool) -> Result<(), CronError> {

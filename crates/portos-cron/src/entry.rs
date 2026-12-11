@@ -145,6 +145,15 @@ pub(super) struct Armed {
     pub(super) next: Timestamp,
     pub(super) fires: u32,
     pub(super) revision: u64,
+    pub(super) claim: Option<Claim>,
+}
+
+/// Delivery state of a claimed occurrence: the attempt in progress, or the next
+/// one after a retry, and when the current claim was taken.
+#[derive(Clone, Copy)]
+pub(super) struct Claim {
+    pub(super) attempt: u32,
+    pub(super) since: Option<Timestamp>,
 }
 
 impl Armed {
@@ -176,6 +185,20 @@ impl Armed {
         {
             self.next = next;
             self.fires += skipped;
+        }
+    }
+
+    /// When the current claim was taken; an entry in flight is never due.
+    pub(super) fn in_flight(&self) -> Option<Timestamp> {
+        self.claim.and_then(|claim| claim.since)
+    }
+
+    /// A session loop keeps its cadence; every other entry advances from the poll.
+    pub(super) fn advance_base(&self, polled: Timestamp) -> Timestamp {
+        if self.entry.scope == Scope::Session && matches!(self.entry.kind, Kind::Every { .. }) {
+            self.next
+        } else {
+            polled
         }
     }
 

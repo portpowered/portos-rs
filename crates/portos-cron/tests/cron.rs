@@ -5,6 +5,8 @@ use std::{
     time::Duration,
 };
 
+#[path = "cron/claims.rs"]
+mod claims;
 #[path = "cron/reminders.rs"]
 mod reminders;
 
