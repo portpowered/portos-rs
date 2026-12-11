@@ -1,0 +1,15 @@
+[package]
+name = "portos-timers"
+description = "The core tick for Port OS harnesses: wake ids, the timers events and commands, and the reducer that keeps the tick's own record."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+portos-types = { version = "0.1.0", path = "../portos-types" }

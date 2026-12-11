@@ -1,7 +1,8 @@
 //! In-process session observations and effects.
 //!
 //! Ported unchanged in shape from Echo's `echo-core-api` `session` module
-//! (portos-echo 2b7f0efa, PR #625). A harness's session reducer consumes
+//! (portos-echo 2b7f0efa, PR #625; the park and loop-hold events from
+//! e96d9776). The [session reducer](crate::reducer) consumes
 //! [`SessionEvent`]s and answers with [`SessionCommands`]; the bridge feeds
 //! media-side facts back as [`SessionChange`]s inside [`SessionEvent::Run`].
 //! Fields stay public and nothing is `#[non_exhaustive]`, so a harness that
@@ -66,6 +67,22 @@ pub enum SessionEvent {
     RunReleased {
         session: SessionHandle,
     },
+    /// Keep the session's handle parked until `until` instead of ending it,
+    /// while something it armed (a watch, for example) may still wake it.
+    Parked {
+        session: SessionHandle,
+        until: Instant,
+    },
+    /// Withdraw the session's park.
+    Unparked {
+        session: SessionHandle,
+    },
+    /// Hold the run open past its ceiling for `until` from now, or release the
+    /// hold with `None`, while a session loop still has ticks to deliver.
+    LoopHold {
+        session: SessionHandle,
+        until: Option<Duration>,
+    },
     Tool(SessionToolEvent),
     Turn(SessionTurnEvent),
     /// Additional playback observations available at the bridge's media fence.
@@ -95,6 +112,9 @@ impl SessionEvent {
             | Self::Deadline { session, .. }
             | Self::ExplicitEnd { session }
             | Self::RunReleased { session }
+            | Self::Parked { session, .. }
+            | Self::Unparked { session }
+            | Self::LoopHold { session, .. }
             | Self::Run { session, .. }
             | Self::Tool(SessionToolEvent::Started { session, .. } | SessionToolEvent::Ended { session, .. }) => {
                 Some(session)
