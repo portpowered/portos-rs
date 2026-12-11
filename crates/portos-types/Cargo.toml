@@ -1,6 +1,6 @@
 [package]
 name = "portos-types"
-description = "Port OS device wire vocabulary shared by Port OS clients: secrets, clocks and endpoint envelopes."
+description = "Port OS device wire vocabulary shared by Port OS clients: secrets, clocks, endpoint envelopes, route interfaces and the reminders-provider messages."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
