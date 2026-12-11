@@ -10,3 +10,7 @@ Copyright 2025 OpenAI
 The JSON-RPC line codec, request correlation and stdio framing in crates/portos-jsonrpc
 are derived from the portos-echo `echo-codex` crate, which speaks the Codex app-server
 protocol and follows the OpenAI Codex implementation.
+
+The app-server protocol types, thread settings and generation supervisor in
+crates/portos-codex are derived from the same `echo-codex` crate and follow the
+Codex app-server protocol's generated schema.
