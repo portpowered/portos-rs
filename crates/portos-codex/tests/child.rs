@@ -2,7 +2,7 @@
 //! which serves the fake app server when started as `<exe> app-server`.
 use portos_codex::{
     ChildLauncher, ClientInfo, ProcessError, Supervisor, SupervisorConfig, ThreadStart,
-    client::{self, ignore},
+    client::{self, refuse_requests},
     fake::FakeAppServer,
 };
 use portos_jsonrpc::Limits;
@@ -60,8 +60,15 @@ async fn launcher_spawns_app_server_with_home_and_cwd() -> Outcome {
     let login = client::start_device_login(&mut io).await?;
     check(login.code.expose() == "FAKE-CODE", "device code")?;
     let thread = client::start_thread(&mut io, &ThreadStart::ephemeral()).await?;
-    let answer = client::run_turn(&mut io, &thread.thread.id, "hi", ignore).await?;
-    check(answer == "You said: hi", "turn answer")?;
+    let answer = client::run_turn(
+        &mut io,
+        &thread.thread.id,
+        "ask",
+        Duration::from_secs(60),
+        refuse_requests,
+    )
+    .await?;
+    check(answer == "You said: ask (refused -32601)", "turn answer")?;
     let record = std::fs::read_to_string(home.join("launched"))?;
     let canonical = record
         .lines()

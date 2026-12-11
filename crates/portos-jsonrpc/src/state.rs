@@ -1,7 +1,7 @@
 //! Bounded request state. The IO owner supplies monotonic elapsed time.
 use crate::{
     Dialect, Message, RequestId, encode,
-    message::{Notification, Reply, Request},
+    message::{ErrorBody, ErrorReply, Notification, Reply, Request},
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -238,21 +238,37 @@ impl<D: Dialect> RpcState<D> {
         self.pack_response(id, result, |reply| to_value(reply))
     }
 
+    /// Refuse a server request exactly once with an error `code` and `message`.
+    /// # Errors
+    /// Reject unsolicited IDs, disconnected sessions and oversized messages.
+    pub fn respond_error(&mut self, id: &RequestId, code: i64, message: &str) -> Result<Vec<u8>, Error> {
+        let limit = self.limits.line_bytes;
+        self.pack_reply(id, |jsonrpc| encode(&error_reply(jsonrpc, id, code, message), limit))
+    }
+
+    pub(crate) fn local_error_response(&mut self, id: &RequestId, code: i64, message: &str) -> Result<Value, Error> {
+        self.pack_reply(id, |jsonrpc| to_value(&error_reply(jsonrpc, id, code, message)))
+    }
+
     fn pack_response<T: Serialize, F>(
         &mut self,
         id: &RequestId,
         result: &T,
         pack: impl FnOnce(&Reply<'_, T>) -> Result<F, Error>,
     ) -> Result<F, Error> {
+        self.pack_reply(id, |jsonrpc| pack(&Reply { jsonrpc, id, result }))
+    }
+
+    fn pack_reply<F>(
+        &mut self,
+        id: &RequestId,
+        pack: impl FnOnce(Option<&'static str>) -> Result<F, Error>,
+    ) -> Result<F, Error> {
         self.connected()?;
         if !self.server_requests.contains(id) {
             return Err(Error::UnknownRequest);
         }
-        let frame = pack(&Reply {
-            jsonrpc: D::VERSION,
-            id,
-            result,
-        })?;
+        let frame = pack(D::VERSION)?;
         self.server_requests.remove(id);
         Ok(frame)
     }
@@ -293,6 +309,14 @@ impl<D: Dialect> RpcState<D> {
     fn fail(&mut self, error: Error) -> Result<(), Error> {
         self.disconnect(error);
         Err(error)
+    }
+}
+
+fn error_reply<'a>(jsonrpc: Option<&'static str>, id: &'a RequestId, code: i64, message: &'a str) -> ErrorReply<'a> {
+    ErrorReply {
+        jsonrpc,
+        id,
+        error: ErrorBody { code, message },
     }
 }
 

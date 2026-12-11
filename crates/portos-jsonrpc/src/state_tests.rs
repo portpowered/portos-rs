@@ -320,9 +320,44 @@ fn each_dialect_frames_requests_replies_and_notifications_its_own_way() -> Resul
         b"{\"jsonrpc\":\"2.0\",\"id\":\"tool\",\"result\":true}\n"
     );
 
+    let refused = decode::<JsonRpc2>(br#"{"jsonrpc":"2.0","id":2,"method":"call"}"#)?;
+    strict.receive(refused, Duration::ZERO)?;
+    assert_eq!(
+        strict.respond_error(&RequestId::Number(2), -32601, "Method not found")?,
+        b"{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}\n"
+    );
+
     let mut codex = RpcState::<Codex>::new(limits)?;
     let (_, request) = codex.request("ping", &json!({}), Duration::ZERO)?;
     assert_eq!(request, b"{\"id\":1,\"method\":\"ping\",\"params\":{}}\n");
     assert_eq!(codex.notify("ready")?, b"{\"method\":\"ready\"}\n");
+    Ok(())
+}
+
+#[test]
+fn server_requests_are_refused_exactly_once_and_free_their_slot() -> Result<(), Error> {
+    let limits = Limits {
+        pending_requests: 1,
+        ..Limits::default()
+    };
+    let mut rpc = RpcState::<Codex>::new(limits)?;
+    let tool = RequestId::Text("tool".into());
+    let call = || Message::Request {
+        id: RequestId::Text("tool".into()),
+        method: "item/tool/call".into(),
+        params: json!({}),
+    };
+    rpc.receive(call(), Duration::ZERO)?;
+    assert_eq!(
+        rpc.respond_error(&tool, -32601, &"x".repeat(1_048_576)),
+        Err(Error::LineTooLong)
+    );
+    assert_eq!(
+        rpc.respond_error(&tool, -32601, "Method not found")?,
+        b"{\"id\":\"tool\",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}\n"
+    );
+    assert_eq!(rpc.respond_error(&tool, -32601, "again"), Err(Error::UnknownRequest));
+    assert_eq!(rpc.respond(&tool, &()), Err(Error::UnknownRequest));
+    rpc.receive(call(), Duration::ZERO)?;
     Ok(())
 }

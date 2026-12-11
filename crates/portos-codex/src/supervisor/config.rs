@@ -29,7 +29,8 @@ pub struct SupervisorConfig {
     pub restart_window: Duration,
     /// A loopback exec-server the launcher registers as an environment, under
     /// the id the harness passes to [`crate::ThreadSettings::with_exec_environment`].
-    /// `None` keeps Codex's shell and file tools without one.
+    /// `None` keeps Codex's shell and file tools without one. Only a
+    /// [`super::LocalLauncher`] reads it; a child generation ignores it.
     pub exec_environment: Option<ExecEnvironment>,
 }
 

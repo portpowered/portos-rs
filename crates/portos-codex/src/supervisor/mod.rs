@@ -88,6 +88,8 @@ impl Supervisor {
 
     /// Reserve the exclusive home for `codex app-server` children, each started
     /// with that home as `CODEX_HOME` and initialized as the launcher's client.
+    /// A child ignores [`SupervisorConfig::exec_environment`], which only an
+    /// in-process launcher reads; pass a child its settings as config overrides.
     /// # Errors
     /// As [`Supervisor::new_local`].
     pub fn new_child(config: SupervisorConfig, launcher: ChildLauncher) -> Result<Self, ProcessError> {
@@ -154,7 +156,9 @@ impl Supervisor {
         let io = match io {
             Ok(io) => io,
             Err(error) => {
-                self.shutdown().await?;
+                // The launch failure is the error to report; a child that
+                // cannot be reaped stays owned for the next shutdown.
+                let _ = self.shutdown().await;
                 return Err(error);
             }
         };

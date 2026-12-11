@@ -4,9 +4,12 @@ use crate::{
     fake::{self, FakeAppServer},
 };
 use portos_jsonrpc::Limits;
+use std::time::Duration;
 use tokio::io::{DuplexStream, ReadHalf, WriteHalf, duplex, split};
 
 type Io = CodexRpc<ReadHalf<DuplexStream>, WriteHalf<DuplexStream>>;
+
+const LONG: Duration = Duration::from_secs(60);
 
 fn client() -> ClientInfo {
     ClientInfo::new("portos_test", "Port OS test", "0.1.0")
@@ -89,7 +92,10 @@ async fn turns_return_the_final_message_and_ignore_other_threads() {
         .unwrap();
     assert_eq!(thread.thread.id, "thread-1");
     let mut others = Vec::new();
-    let answer = run_turn(&mut io, "thread-1", "hello there", |_, message| others.push(message)).await;
+    let answer = run_turn(&mut io, "thread-1", "hello there", LONG, |_, message| {
+        others.push(message);
+    })
+    .await;
     assert_eq!(answer.unwrap(), "You said: hello there");
     let methods: Vec<String> = others
         .iter()
@@ -99,7 +105,7 @@ async fn turns_return_the_final_message_and_ignore_other_threads() {
         })
         .collect();
     assert_eq!(methods, ["item/agentMessage/delta", "turn/started"]);
-    let answer = run_turn(&mut io, "thread-1", "deltas: only", ignore).await;
+    let answer = run_turn(&mut io, "thread-1", "deltas: only", LONG, refuse_requests).await;
     assert_eq!(answer.unwrap(), "You said: deltas: only");
     let settings = ThreadSettings::new(vec![]);
     assert_eq!(start_thread(&mut io, &settings).await.unwrap().thread.id, "thread-2");
@@ -108,7 +114,7 @@ async fn turns_return_the_final_message_and_ignore_other_threads() {
 #[tokio::test]
 async fn failed_turns_are_typed_and_keep_the_message_out_of_debug() {
     let (mut io, _task) = ready(FakeAppServer::new()).await;
-    let failed = run_turn(&mut io, "thread-1", "fail", ignore).await;
+    let failed = run_turn(&mut io, "thread-1", "fail", LONG, refuse_requests).await;
     let detail = match failed {
         Err(TurnError::Failed(detail)) => detail.unwrap(),
         other => unreachable!("the turn did not fail: {other:?}"),
@@ -131,15 +137,15 @@ async fn failed_turns_are_typed_and_keep_the_message_out_of_debug() {
 async fn turn_start_failures_say_whether_the_turn_may_have_run() {
     let (mut io, _task) = connect(FakeAppServer::new());
     assert_eq!(
-        run_turn(&mut io, "thread-1", "hi", ignore).await,
+        run_turn(&mut io, "thread-1", "hi", LONG, refuse_requests).await,
         Err(TurnError::Refused(Error::Remote(-32002)))
     );
     let (mut io, task) = ready(FakeAppServer::new()).await;
     task.abort();
     let _ = task.await;
-    let lost = run_turn(&mut io, "thread-1", "hi", ignore).await;
+    let lost = run_turn(&mut io, "thread-1", "hi", LONG, refuse_requests).await;
     assert!(matches!(lost, Err(TurnError::OutcomeUnknown(_))), "{lost:?}");
-    let refused = run_turn(&mut io, "thread-1", "hi", ignore).await;
+    let refused = run_turn(&mut io, "thread-1", "hi", LONG, refuse_requests).await;
     assert!(matches!(refused, Err(TurnError::NotSent(_))), "{refused:?}");
 }
 
@@ -149,7 +155,7 @@ async fn a_call_returns_the_sdp_answer_and_stop_closes_it() {
     let mut seen = Vec::new();
     let start = RealtimeStart::new("thread-1", "v=0 offer");
     assert_eq!(
-        start_call(&mut io, &start, events(&mut seen)).await.unwrap(),
+        start_call(&mut io, &start, LONG, events(&mut seen)).await.unwrap(),
         fake::SDP_ANSWER
     );
     assert_eq!(seen, []);
@@ -178,17 +184,99 @@ async fn a_call_returns_the_sdp_answer_and_stop_closes_it() {
 async fn a_refused_call_is_typed() {
     let (mut io, _task) = ready(FakeAppServer::new()).await;
     let start = RealtimeStart::realtime("thread-1", "refuse", "gpt-realtime", "marin", "low");
-    let detail = match start_call(&mut io, &start, ignore).await {
+    let detail = match start_call(&mut io, &start, LONG, refuse_requests).await {
         Err(CallError::Failed(detail)) => detail,
         other => unreachable!("the call was not refused: {other:?}"),
     };
     assert_eq!(detail.text(), "synthetic refusal");
-    let closed = json!({"method": "thread/realtime/closed", "params": {"threadId": "t", "reason": "gone"}});
-    let closed = portos_jsonrpc::decode_value::<Codex>(closed).unwrap();
+    let closed = || {
+        let closed = json!({"method": "thread/realtime/closed", "params": {"threadId": "t", "reason": "gone"}});
+        portos_jsonrpc::decode_value::<Codex>(closed).unwrap()
+    };
+    let mut answer = CallAnswer {
+        thread_id: "t",
+        started: false,
+    };
+    assert!(matches!(answer.observe(closed()), Observed::Other(_)));
+    answer.started = true;
     assert!(matches!(
-        call_answer("t", closed),
+        answer.observe(closed()),
         Observed::Finished(Err(CallError::Closed(Some(_))))
     ));
+}
+
+#[tokio::test]
+async fn a_call_restarted_right_after_stop_skips_the_earlier_close() {
+    let (mut io, _task) = ready(FakeAppServer::new()).await;
+    let start = RealtimeStart::new("thread-1", "v=0 offer");
+    assert_eq!(
+        start_call(&mut io, &start, LONG, refuse_requests).await.unwrap(),
+        fake::SDP_ANSWER
+    );
+    stop_call(&mut io, "thread-1").await.unwrap();
+    let mut seen = Vec::new();
+    assert_eq!(
+        start_call(&mut io, &start, LONG, events(&mut seen)).await.unwrap(),
+        fake::SDP_ANSWER
+    );
+    let kinds: Vec<EventKind> = seen.into_iter().map(|event| event.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            EventKind::TranscriptDone {
+                thread_id: "thread-1".into(),
+                role: "assistant".into(),
+                text: "hello".into()
+            },
+            EventKind::CallClosed {
+                thread_id: "thread-1".into(),
+                reason: Some("requested".into())
+            }
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_call_times_out() {
+    let (mut io, _task) = ready(FakeAppServer::new()).await;
+    let start = RealtimeStart::new("thread-1", "silent");
+    let late = start_call(&mut io, &start, Duration::from_secs(5), refuse_requests).await;
+    assert_eq!(late, Err(CallError::Rpc(Error::Deadline)));
+    assert!(signed_in(&mut io).await.unwrap());
+}
+
+#[tokio::test]
+async fn server_requests_mid_turn_are_refused_and_the_turn_completes() {
+    let (mut io, _task) = ready(FakeAppServer::new()).await;
+    // More turns than pending slots: every refusal frees its slot.
+    for _ in 0..=Limits::default().pending_requests {
+        let answer = run_turn(&mut io, "thread-1", "ask", LONG, refuse_requests).await;
+        assert_eq!(answer.unwrap(), "You said: ask (refused -32601)");
+    }
+    let answer = run_turn(&mut io, "thread-1", "ask", LONG, |io: &mut Io, message| {
+        if let Message::Request { id, .. } = message {
+            io.respond(&id, &json!({"contentItems": [], "success": true})).unwrap();
+        }
+    })
+    .await;
+    assert_eq!(answer.unwrap(), "You said: ask (answered)");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_turn_past_its_deadline_is_outcome_unknown_and_interrupted() {
+    let (mut io, _task) = ready(FakeAppServer::new()).await;
+    let late = run_turn(&mut io, "thread-1", "hang", Duration::from_secs(5), refuse_requests).await;
+    assert_eq!(late, Err(TurnError::OutcomeUnknown(Error::Deadline)));
+    match io.next_event().await.unwrap() {
+        Message::Notification { method, params, .. } => {
+            assert_eq!(method, "turn/completed");
+            assert_eq!(params["turn"]["id"], "turn-1");
+            assert_eq!(params["turn"]["status"], "interrupted");
+        }
+        _ => unreachable!("not the interrupted turn's completion"),
+    }
+    let answer = run_turn(&mut io, "thread-1", "hi", LONG, refuse_requests).await;
+    assert_eq!(answer.unwrap(), "You said: hi");
 }
 
 #[test]

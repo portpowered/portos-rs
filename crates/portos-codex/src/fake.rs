@@ -7,8 +7,12 @@
 //!   `account/login/completed`;
 //! - `turn/start` answers `You said: <text>` as deltas and a completed item; a
 //!   turn whose text is `fail` fails, and one starting `deltas:` sends no item;
+//!   `ask` first sends the request [`ASK_ID`] and finishes once it is answered,
+//!   with the answer's error code in its text; `hang` runs until
+//!   `turn/interrupt`;
 //! - `thread/realtime/start` answers the SDP `v=0 fake-answer` and one
-//!   transcript line, or a realtime error for the offer `refuse`;
+//!   transcript line, a realtime error for the offer `refuse`, or nothing for
+//!   the offer `silent`;
 //! - `thread/realtime/stop` closes the call.
 //!
 //! Every notification carries a deterministic `emittedAtMs`, and each turn
@@ -30,6 +34,7 @@ pub struct FakeAppServer {
     threads: u32,
     turns: u32,
     emitted: i64,
+    waiting: Option<Waiting>,
 }
 
 impl FakeAppServer {
@@ -72,9 +77,12 @@ impl FakeAppServer {
 
     /// The envelopes the fake sends for one inbound envelope, in order.
     pub fn handle(&mut self, message: &Value) -> Vec<Value> {
-        let method = message.get("method").and_then(Value::as_str).unwrap_or_default();
         let Some(id) = message.get("id").cloned() else {
             return Vec::new();
+        };
+        let Some(method) = message.get("method").and_then(Value::as_str) else {
+            let notes = self.answered(message);
+            return notes.into_iter().map(|note| self.stamp(note)).collect();
         };
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         if method == "initialize" {
@@ -95,6 +103,7 @@ impl FakeAppServer {
                 )
             }
             "turn/start" => self.turn(&params),
+            "turn/interrupt" => (json!({}), self.interrupt(&params)),
             "thread/realtime/start" => (json!({}), call(&params)),
             "thread/realtime/stop" => {
                 let thread = params.get("threadId").cloned().unwrap_or(Value::Null);
@@ -112,6 +121,9 @@ impl FakeAppServer {
     }
 
     fn stamp(&mut self, mut note: Value) -> Value {
+        if note.get("id").is_some() {
+            return note;
+        }
         self.emitted += 1;
         note["emittedAtMs"] = json!(1_000 + self.emitted);
         note
@@ -147,7 +159,8 @@ impl FakeAppServer {
         let text = params
             .pointer("/input/0/text")
             .and_then(Value::as_str)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .to_owned();
         let ids = json!({"threadId": thread, "turnId": turn, "itemId": "item-1"});
         let delta = |delta: &str| {
             let mut params = ids.clone();
@@ -164,32 +177,82 @@ impl FakeAppServer {
                 json!({"threadId": thread, "turn": {"id": turn, "status": "inProgress"}}),
             ),
             delta("You said: "),
-            delta(text),
+            delta(&text),
         ];
-        let answer = format!("You said: {text}");
-        if !text.starts_with("deltas:") {
-            let item = json!({"type": "agentMessage", "id": "item-1", "text": answer});
-            notes.push(note(
-                "item/completed",
-                json!({"threadId": thread, "turnId": turn, "item": item}),
-            ));
+        let reply = json!({"turn": {"id": turn, "status": "inProgress", "items": []}});
+        match text.as_str() {
+            "hang" => self.waiting = Some(Waiting::Interrupt { thread, turn }),
+            "ask" => {
+                let call = json!({"threadId": thread, "turnId": turn, "callId": "call-1",
+                    "tool": "lookup", "arguments": {}});
+                notes.push(json!({"id": ASK_ID, "method": "item/tool/call", "params": call}));
+                self.waiting = Some(Waiting::Answer { thread, turn });
+            }
+            _ => notes.extend(finish(&thread, &turn, &text)),
         }
-        let finished = if text == "fail" {
-            json!({"id": turn, "status": "failed", "error": {"message": "synthetic failure"}})
-        } else {
-            json!({"id": turn, "status": "completed", "error": null})
-        };
-        notes.push(note("turn/completed", json!({"threadId": thread, "turn": finished})));
-        (
-            json!({"turn": {"id": turn, "status": "inProgress", "items": []}}),
-            notes,
-        )
+        (reply, notes)
     }
+
+    fn answered(&mut self, message: &Value) -> Vec<Value> {
+        let Some(Waiting::Answer { thread, turn }) = self.waiting.take() else {
+            return Vec::new();
+        };
+        let outcome = match message.pointer("/error/code").and_then(Value::as_i64) {
+            Some(code) => format!("ask (refused {code})"),
+            None => "ask (answered)".to_owned(),
+        };
+        finish(&thread, &turn, &outcome)
+    }
+
+    fn interrupt(&mut self, params: &Value) -> Vec<Value> {
+        let Some(Waiting::Interrupt { thread, turn }) = self.waiting.take() else {
+            return Vec::new();
+        };
+        if params.get("turnId").and_then(Value::as_str) != Some(turn.as_str()) {
+            return Vec::new();
+        }
+        let finished = json!({"id": turn, "status": "interrupted", "error": null});
+        vec![note("turn/completed", json!({"threadId": thread, "turn": finished}))]
+    }
+}
+
+/// The id of the request an `ask` turn sends.
+pub const ASK_ID: &str = "fake-ask";
+
+/// A turn the fake holds open.
+#[derive(Clone, Debug)]
+enum Waiting {
+    /// Until `turn/interrupt`.
+    Interrupt { thread: Value, turn: String },
+    /// Until the client answers [`ASK_ID`].
+    Answer { thread: Value, turn: String },
+}
+
+fn finish(thread: &Value, turn: &str, text: &str) -> Vec<Value> {
+    let mut notes = Vec::new();
+    if !text.starts_with("deltas:") {
+        let item = json!({"type": "agentMessage", "id": "item-1", "text": format!("You said: {text}")});
+        notes.push(note(
+            "item/completed",
+            json!({"threadId": thread, "turnId": turn, "item": item}),
+        ));
+    }
+    let finished = if text == "fail" {
+        json!({"id": turn, "status": "failed", "error": {"message": "synthetic failure"}})
+    } else {
+        json!({"id": turn, "status": "completed", "error": null})
+    };
+    notes.push(note("turn/completed", json!({"threadId": thread, "turn": finished})));
+    notes
 }
 
 fn call(params: &Value) -> Vec<Value> {
     let thread = params.get("threadId").cloned().unwrap_or(Value::Null);
-    if params.pointer("/transport/sdp").and_then(Value::as_str) == Some("refuse") {
+    let offer = params.pointer("/transport/sdp").and_then(Value::as_str);
+    if offer == Some("silent") {
+        return Vec::new();
+    }
+    if offer == Some("refuse") {
         return vec![note(
             "thread/realtime/error",
             json!({"threadId": thread, "message": "synthetic refusal"}),

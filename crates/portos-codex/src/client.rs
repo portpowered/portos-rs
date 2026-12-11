@@ -4,17 +4,21 @@
 //! (and, for turns and realtime calls, the notifications that finish it)
 //! arrive. Messages a call does not consume, including server requests, go to
 //! the caller's `aside` handler with the IO, so it can answer requests at once
-//! or queue messages for later. Nothing runs in the background.
+//! ([`refuse_requests`] refuses them all) or queue messages for later. Nothing
+//! runs in the background.
 use crate::protocol::{
     AccountRead, AccountReadResult, ClientInfo, LoginParams, LoginResult, RealtimeStart, ThreadId, ThreadStartResult,
-    initialize_params,
+    TurnInterrupt, initialize_params,
 };
-use portos_jsonrpc::{Codex, Error, Message, RpcIo};
+use portos_jsonrpc::{Codex, Error, Message, RequestId, RpcIo};
 use portos_types::Secret;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::fmt;
-use tokio::io::{AsyncRead, AsyncWrite};
+use std::{fmt, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    time::timeout,
+};
 
 /// The Codex dialect's IO over any byte stream.
 pub type CodexRpc<R, W> = RpcIo<R, W, Codex>;
@@ -109,8 +113,22 @@ pub struct DeviceLogin {
     pub code: Secret<String>,
 }
 
-/// An `aside` handler that drops every message a call does not consume.
-pub fn ignore<R, W>(_: &mut CodexRpc<R, W>, _: Message) {}
+/// An `aside` handler that refuses every server request with -32601 (method
+/// not found) and drops notifications. A request must be answered: Codex waits
+/// for it, and each unanswered one holds a pending slot.
+pub fn refuse_requests<R, W>(io: &mut CodexRpc<R, W>, message: Message)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    if let Message::Request { id, .. } = message {
+        // A refusal that cannot be queued fails with the connection itself.
+        let _ = io.respond_error(&id, METHOD_NOT_FOUND, "Method not found");
+    }
+}
+
+/// The JSON-RPC error code [`refuse_requests`] answers with.
+pub const METHOD_NOT_FOUND: i64 = -32601;
 
 async fn call<R, W, T>(io: &mut CodexRpc<R, W>, method: &str, params: &impl Serialize) -> Result<T, ClientError>
 where
@@ -220,15 +238,21 @@ where
 
 /// Run one text turn and return its final agent message: the last completed
 /// `agentMessage` item, or the streamed deltas when no item completed.
-/// Wrap it in a timeout to bound a turn; a turn can run tools for long.
+///
+/// The turn must finish `within` the given time. When it does not, a turn the
+/// app server has accepted is interrupted (`turn/interrupt`, bounded by the
+/// IO's request timeout) so its stream stops, and the result is
+/// [`TurnError::OutcomeUnknown`] with [`Error::Deadline`]. Its final
+/// `turn/completed` then reaches the caller like any other notification.
 ///
 /// # Errors
 /// See [`TurnError`]; once `turn/start` may have been sent, a transport
-/// failure is [`TurnError::OutcomeUnknown`].
+/// failure or the deadline is [`TurnError::OutcomeUnknown`].
 pub async fn run_turn<R, W, F>(
     io: &mut CodexRpc<R, W>,
     thread_id: &str,
     text: &str,
+    within: Duration,
     mut aside: F,
 ) -> Result<String, TurnError>
 where
@@ -238,16 +262,40 @@ where
 {
     let params = json!({"threadId": thread_id, "input": [{"type": "text", "text": text}]});
     let id = io.begin_request("turn/start", &params).map_err(TurnError::NotSent)?;
-    let reply = io.wait_reply(&id).await.map_err(|error| match error {
-        Error::Remote(_) | Error::RemoteTransient(_) => TurnError::Refused(error),
-        _ => TurnError::OutcomeUnknown(error),
-    })?;
     let mut answer = TurnAnswer {
         thread_id,
-        turn_id: reply.pointer("/turn/id").and_then(Value::as_str).map(str::to_owned),
+        turn_id: None,
         deltas: String::new(),
         last: None,
     };
+    let driven = timeout(within, drive_turn(io, &id, &mut answer, &mut aside)).await;
+    if let Ok(result) = driven {
+        return result;
+    }
+    io.cancel(&id);
+    if let Some(turn_id) = answer.turn_id {
+        // Best effort: the deadline's outcome stays unknown either way.
+        let _ = interrupt_turn(io, thread_id, &turn_id).await;
+    }
+    Err(TurnError::OutcomeUnknown(Error::Deadline))
+}
+
+async fn drive_turn<R, W, F>(
+    io: &mut CodexRpc<R, W>,
+    id: &RequestId,
+    answer: &mut TurnAnswer<'_>,
+    aside: &mut F,
+) -> Result<String, TurnError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+    F: FnMut(&mut CodexRpc<R, W>, Message),
+{
+    let reply = io.wait_reply(id).await.map_err(|error| match error {
+        Error::Remote(_) | Error::RemoteTransient(_) => TurnError::Refused(error),
+        _ => TurnError::OutcomeUnknown(error),
+    })?;
+    answer.turn_id = reply.pointer("/turn/id").and_then(Value::as_str).map(str::to_owned);
     loop {
         let message = io.next_event().await.map_err(TurnError::OutcomeUnknown)?;
         match answer.observe(message) {
@@ -256,6 +304,25 @@ where
             Observed::Other(message) => aside(io, message),
         }
     }
+}
+
+/// `turn/interrupt` for a running turn; its `turn/completed` follows with the
+/// status `interrupted`.
+///
+/// # Errors
+/// The call failed or was refused.
+pub async fn interrupt_turn<R, W>(io: &mut CodexRpc<R, W>, thread_id: &str, turn_id: &str) -> Result<(), ClientError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let params = TurnInterrupt {
+        thread_id: thread_id.to_owned(),
+        turn_id: turn_id.to_owned(),
+    };
+    let id = io.begin_request("turn/interrupt", &params)?;
+    io.wait_reply(&id).await?;
+    Ok(())
 }
 
 enum Observed<T> {
@@ -313,14 +380,21 @@ impl TurnAnswer<'_> {
 /// Start a realtime call with the caller's WebRTC offer and return the SDP
 /// answer, which arrives as the `thread/realtime/sdp` notification.
 ///
+/// Until this start's `thread/realtime/started`, a `thread/realtime/closed`
+/// on the thread belongs to an earlier call (a stop, or the close Codex
+/// sends when a new call replaces one) and goes to `aside`. A realtime error
+/// fails the start at any point.
+///
 /// A call does not end by itself when the peer leaves: the caller must
-/// [`stop_call`] it.
+/// [`stop_call`] it, also after [`Error::Deadline`], when it may have started.
 ///
 /// # Errors
-/// See [`CallError`].
+/// See [`CallError`]. No answer `within` the given time is
+/// [`CallError::Rpc`] with [`Error::Deadline`].
 pub async fn start_call<R, W, F>(
     io: &mut CodexRpc<R, W>,
     start: &RealtimeStart<'_>,
+    within: Duration,
     mut aside: F,
 ) -> Result<String, CallError>
 where
@@ -331,41 +405,64 @@ where
     let id = io
         .begin_request("thread/realtime/start", start)
         .map_err(CallError::Rpc)?;
-    io.wait_reply(&id).await.map_err(CallError::Rpc)?;
-    loop {
-        let message = io.next_event().await.map_err(CallError::Rpc)?;
-        match call_answer(start.thread_id(), message) {
-            Observed::Consumed => {}
-            Observed::Finished(result) => return result,
-            Observed::Other(message) => aside(io, message),
+    let mut answer = CallAnswer {
+        thread_id: start.thread_id(),
+        started: false,
+    };
+    let driven = timeout(within, async {
+        io.wait_reply(&id).await.map_err(CallError::Rpc)?;
+        loop {
+            let message = io.next_event().await.map_err(CallError::Rpc)?;
+            match answer.observe(message) {
+                Observed::Consumed => {}
+                Observed::Finished(result) => return result,
+                Observed::Other(message) => aside(io, message),
+            }
         }
-    }
+    })
+    .await;
+    driven.unwrap_or_else(|_| {
+        io.cancel(&id);
+        Err(CallError::Rpc(Error::Deadline))
+    })
 }
 
-fn call_answer(thread_id: &str, message: Message) -> Observed<Result<String, CallError>> {
-    let Message::Notification { method, params, .. } = &message else {
-        return Observed::Other(message);
-    };
-    if params.get("threadId").and_then(Value::as_str) != Some(thread_id) {
-        return Observed::Other(message);
-    }
-    let text = |key: &str| {
-        params
-            .get(key)
-            .and_then(Value::as_str)
-            .map(|text| Detail(text.to_owned()))
-    };
-    match method.as_str() {
-        "thread/realtime/sdp" => match params.get("sdp").and_then(Value::as_str) {
-            Some(sdp) => Observed::Finished(Ok(sdp.to_owned())),
-            None => Observed::Consumed,
-        },
-        "thread/realtime/error" => {
-            let detail = text("message").unwrap_or_else(|| Detail(String::new()));
-            Observed::Finished(Err(CallError::Failed(detail)))
+struct CallAnswer<'a> {
+    thread_id: &'a str,
+    started: bool,
+}
+
+impl CallAnswer<'_> {
+    fn observe(&mut self, message: Message) -> Observed<Result<String, CallError>> {
+        let Message::Notification { method, params, .. } = &message else {
+            return Observed::Other(message);
+        };
+        if params.get("threadId").and_then(Value::as_str) != Some(self.thread_id) {
+            return Observed::Other(message);
         }
-        "thread/realtime/closed" => Observed::Finished(Err(CallError::Closed(text("reason")))),
-        _ => Observed::Other(message),
+        let text = |key: &str| {
+            params
+                .get(key)
+                .and_then(Value::as_str)
+                .map(|text| Detail(text.to_owned()))
+        };
+        match method.as_str() {
+            "thread/realtime/started" if !self.started => self.started = true,
+            "thread/realtime/sdp" => {
+                if let Some(sdp) = params.get("sdp").and_then(Value::as_str) {
+                    return Observed::Finished(Ok(sdp.to_owned()));
+                }
+            }
+            "thread/realtime/error" => {
+                let detail = text("message").unwrap_or_else(|| Detail(String::new()));
+                return Observed::Finished(Err(CallError::Failed(detail)));
+            }
+            "thread/realtime/closed" if self.started => {
+                return Observed::Finished(Err(CallError::Closed(text("reason"))));
+            }
+            _ => return Observed::Other(message),
+        }
+        Observed::Consumed
     }
 }
 

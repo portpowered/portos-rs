@@ -141,6 +141,21 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin, D: Dialect> RpcIo<R, W, D> {
         Ok(())
     }
 
+    /// Queue one error reply (for example -32601, method not found) using the
+    /// original server request ID.
+    /// # Errors
+    /// Rejected admission/serialization leaves the server request answerable.
+    pub fn respond_error(&mut self, id: &RequestId, code: i64, message: &str) -> Result<(), Error> {
+        let deadline = self.admit_output()?;
+        let output = if self.local() {
+            Output::Local(self.state.local_error_response(id, code, message)?)
+        } else {
+            Output::Stream(self.state.respond_error(id, code, message)?)
+        };
+        self.enqueue(None, output, deadline);
+        Ok(())
+    }
+
     /// Release admission and discard a wholly unsent request. A partial frame
     /// must finish to preserve framing; any late response is ignored.
     pub fn cancel(&mut self, id: &RequestId) -> bool {

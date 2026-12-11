@@ -33,10 +33,12 @@ async fn embedded_io_correlates_typed_envelopes_and_retires_the_generation() -> 
             expected: VecDeque::from([
                 json!({"id":1,"method":"account/read","params":{"refreshToken":false}}),
                 json!({"id":"tool","result":{"success":true}}),
+                json!({"id":9,"error":{"code":-32601,"message":"Method not found"}}),
             ]),
             inbound: VecDeque::from([
                 decode_value::<Codex>(json!({"id":"tool","method":"item/tool/call","params":{"tool":"echo"}}))?,
                 decode_value::<Codex>(json!({"id":1,"result":{"account":null}}))?,
+                decode_value::<Codex>(json!({"id":9,"method":"item/tool/call","params":{}}))?,
             ]),
         }),
         Limits::default(),
@@ -54,6 +56,17 @@ async fn embedded_io_correlates_typed_envelopes_and_retires_the_generation() -> 
     io.respond(&tool, &json!({"success":true}))?;
     io.flush().await?;
     assert_eq!(io.respond(&tool, &Value::Null), Err(RpcError::UnknownRequest));
+    let refused = RequestId::Number(9);
+    match io.next_event().await? {
+        Message::Request { id, .. } => assert_eq!(id, refused),
+        _ => return Err(RpcError::Malformed),
+    }
+    io.respond_error(&refused, -32601, "Method not found")?;
+    io.flush().await?;
+    assert_eq!(
+        io.respond_error(&refused, -32601, "again"),
+        Err(RpcError::UnknownRequest)
+    );
     assert!(matches!(io.next_event().await, Err(RpcError::Disconnected)));
     assert_eq!(io.begin_request("account/read", &()), Err(RpcError::Disconnected));
     Ok(())

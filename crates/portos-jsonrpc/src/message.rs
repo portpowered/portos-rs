@@ -114,6 +114,21 @@ pub(crate) struct Reply<'a, T> {
     pub result: &'a T,
 }
 
+/// An outbound error reply to a server request.
+#[derive(Serialize)]
+pub(crate) struct ErrorReply<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jsonrpc: Option<&'static str>,
+    pub id: &'a RequestId,
+    pub error: ErrorBody<'a>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ErrorBody<'a> {
+    pub code: i64,
+    pub message: &'a str,
+}
+
 /// An outbound method-only notification.
 #[derive(Serialize)]
 pub(crate) struct Notification<'a> {
