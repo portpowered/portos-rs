@@ -16,7 +16,7 @@ use crate::{
 };
 use close::Close;
 use futures_util::{SinkExt, Stream, StreamExt, stream::FuturesUnordered};
-pub use outbox::{Delivery, Outbox};
+pub use outbox::{Delivery, MAX_REFUSAL, Outbox};
 use portos_auth::{AuthError, EndpointTokenSource};
 use reqwest::{Client, Url};
 use std::{fmt::Write as _, future::Future, pin::Pin, time::Duration};
