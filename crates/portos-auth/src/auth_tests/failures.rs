@@ -146,8 +146,11 @@ async fn t3_faults_are_bounded_redacted_and_revoke_can_be_retried() {
     assert_eq!(h.record()["grant"], json!(null));
 }
 
+/// A refresh whose answer is lost after the issuer rotated it times out
+/// without a hidden replay and keeps the grant; the next refresh replays the
+/// spent token once, and only the issuer's `invalid_grant` unlinks it.
 #[tokio::test(start_paused = true)]
-async fn t3_stalled_refresh_times_out_without_hidden_replay() {
+async fn t3_stalled_refresh_times_out_keeps_the_grant_and_a_spent_replay_unlinks() {
     let h = Harness::linked().await;
     h.mock.state.lock().unwrap().hold = Some("/custom/token".into());
     let task = tokio::spawn({
@@ -157,9 +160,15 @@ async fn t3_stalled_refresh_times_out_without_hidden_replay() {
     until(|| h.mock.state.lock().unwrap().held).await;
     advance(Duration::from_secs(3)).await;
     error(drive(task).await.unwrap(), AuthError::Transport);
-    error(drive(h.client.force_refresh()).await, AuthError::RelinkRequired);
     assert_eq!(h.mock.refreshes(), 1);
+    assert!(h.client.has_grant());
     assert_eq!(h.record()["grant"]["access_token"], "access-1");
+    h.mock.state.lock().unwrap().hold = None;
+    h.mock.release.notify_one();
+    error(drive(h.client.force_refresh()).await, AuthError::RelinkRequired);
+    assert_eq!(h.mock.refreshes(), 2);
+    assert!(!h.client.has_grant());
+    assert_eq!(h.record()["grant"], json!(null));
 }
 
 #[tokio::test(start_paused = true)]
@@ -214,12 +223,14 @@ async fn t3_discovery_and_refresh_server_failures_are_redacted_without_retry() {
     let h = Harness::linked().await;
     h.mock.fault("/custom/token", 503, json!({"error":sentinel}));
     let failure = drive(h.client.force_refresh()).await.err().unwrap();
-    assert!(!h.client.has_grant());
+    assert!(h.client.has_grant(), "a 5xx says nothing about the grant");
     assert_eq!(failure, AuthError::Transport);
     assert!(!format!("{failure:?} {failure}").contains(sentinel));
-    error(drive(h.client.access_token()).await, AuthError::RelinkRequired);
     assert_eq!(h.mock.refreshes(), 1);
     assert_eq!(h.record()["grant"]["access_token"], "access-1");
+    h.mock.state.lock().unwrap().fault = None;
+    assert_eq!(drive(h.client.force_refresh()).await.unwrap().expose(), "access-2");
+    assert_eq!(h.mock.refreshes(), 2);
 }
 
 #[tokio::test(start_paused = true)]

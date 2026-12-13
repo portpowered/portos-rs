@@ -101,17 +101,32 @@ impl AuthClient {
             Some(state.record.private_key_jwk.expose()),
             self.now(),
         )
-        .await
-        .map_err(AuthError::from);
+        .await;
         match result {
             Ok(Reply::Value(pair)) => pair.grant(self.now(), &resources),
-            Err(AuthError::RelinkRequired) => {
+            Err(refusal) if refusal.error == AuthError::RelinkRequired => {
                 self.publish(state, None, Commit::Unlink)?;
                 Err(AuthError::RelinkRequired)
             }
-            Err(error) => Err(error),
+            Err(refusal) if refusal.transient() => {
+                // Kept even if the issuer may have rotated it: a spent refresh is refused (invalid_grant) and only that unlinks.
+                self.reinstate(state)?;
+                Err(AuthError::Transport)
+            }
+            Err(refusal) => Err(refusal.error),
             Ok(_) => Err(AuthError::Protocol),
         }
+    }
+
+    /// Commit the grant again after a refresh that met no answer from the
+    /// issuer: the write-ahead copy without it is replaced, and it serves.
+    fn reinstate(&self, state: &mut State) -> Result<(), AuthError> {
+        if self.writes_ahead(&state.record) {
+            self.store.save(&state.record)?;
+        }
+        state.uncertain = false;
+        self.linked.store(state.record.grant.is_some(), Ordering::Release);
+        Ok(())
     }
 }
 

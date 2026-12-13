@@ -197,6 +197,7 @@ impl Gateway {
             stop,
             reason,
             http_status: None,
+            token: false,
         };
         let url = addressed(&self.socket_prefix, auth_link);
         let mut request = url
@@ -207,7 +208,10 @@ impl Gateway {
         } else {
             tokens.access_token().await
         }
-        .map_err(|error| refused(Some(token_stop(&error)), auth_reason(&error)))?;
+        .map_err(|error| Refused {
+            token: true,
+            ..refused(token_stop(&error), auth_reason(&error))
+        })?;
         let mut bearer = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
             .map_err(|_| refused(Some(Ended::Unavailable), "request"))?;
         bearer.set_sensitive(true);
@@ -225,6 +229,7 @@ impl Gateway {
                     stop: terminal.then_some(Ended::Unavailable),
                     reason: if terminal { "rejected" } else { "server_error" },
                     http_status: Some(status.as_u16()),
+                    token: false,
                 })
             }
             Ok(Err(error)) => Err(refused(None, tls::unanswered(&error))),
@@ -315,7 +320,8 @@ impl Gateway {
                     if let Some(ended) = refused.stop {
                         return ended;
                     }
-                    retry.fresh = false;
+                    // A token that never arrived is still owed fresh, if it was.
+                    retry.fresh &= refused.token;
                 }
             }
             events.state(LinkState::Connecting);
@@ -360,6 +366,8 @@ struct Refused {
     stop: Option<Ended>,
     reason: &'static str,
     http_status: Option<u16>,
+    /// The bearer token could not be had, so no upgrade was sent.
+    token: bool,
 }
 
 /// What one gateway message asks of the socket.
@@ -488,11 +496,14 @@ impl Retry {
     }
 }
 
-/// A grant failure ends the link: relink, or unavailable.
-fn token_stop(error: &AuthError) -> Ended {
+/// A token the issuer never answered for is retried with the link's backoff;
+/// the grant owner keeps the grant. Any other grant failure ends the link:
+/// relink, or unavailable.
+fn token_stop(error: &AuthError) -> Option<Ended> {
     match error {
-        AuthError::RelinkRequired => Ended::Relink,
-        _ => Ended::Unavailable,
+        AuthError::Transport => None,
+        AuthError::RelinkRequired => Some(Ended::Relink),
+        _ => Some(Ended::Unavailable),
     }
 }
 
