@@ -82,6 +82,9 @@ pub struct State {
     pub metadata: Option<Value>,
     pub hold: Option<String>,
     pub held: bool,
+    /// Close the next request to this path unanswered and unprocessed: a
+    /// transport failure (no HTTP status) that changed nothing at the issuer.
+    pub drop_next: Option<String>,
     mcp_access: u64,
     pub endpoint: EndpointState,
 }
@@ -270,6 +273,11 @@ async fn handle(
     let (status, body, hold) = {
         let mut state = shared.lock().map_err(|_| invalid())?;
         request.time = state.elapsed.unwrap_or(request.time);
+        if state.drop_next.as_ref() == Some(&request.path) {
+            state.drop_next = None;
+            state.requests.push(request);
+            return Ok(());
+        }
         let hold = state.hold.as_ref() == Some(&request.path);
         if hold {
             state.held = true;

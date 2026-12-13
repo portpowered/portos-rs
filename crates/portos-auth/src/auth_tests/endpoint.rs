@@ -409,3 +409,28 @@ fn assert_refreshes(mock: &Mock, expected: &[(&str, &str)]) {
         assert!(!request.headers.contains_key("authorization"));
     }
 }
+
+/// A refresh that dies in transit (no HTTP status) keeps the grant in memory
+/// and on disk, and the next call refreshes with it again and succeeds.
+#[tokio::test(start_paused = true)]
+async fn t3_endpoint_refresh_lost_in_transit_keeps_the_grant_and_retries() {
+    let mock = Mock::start().await;
+    mock.set_epoch(EPOCH);
+    mock.enable_endpoint_audience().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let owner = linked(&mock, home.path(), &SCOPES).await;
+    let endpoint = owner.endpoint_grant(&mock.base).unwrap();
+    mock.state.lock().unwrap().drop_next = Some("/custom/token".into());
+    error(drive(endpoint.access_token()).await, AuthError::Transport);
+    assert!(owner.has_grant());
+    assert_eq!(owner.endpoint_unready(&mock.base).await, None);
+    let durable: Value = serde_json::from_slice(&std::fs::read(home.path().join("grant.json")).unwrap()).unwrap();
+    assert_eq!(durable["grant"]["refresh_token"], "refresh-1");
+    assert_eq!(
+        drive(endpoint.access_token()).await.unwrap().expose(),
+        "endpoint-access-2"
+    );
+    assert_refreshes(&mock, &[(&mock.base, "refresh-1"), (&mock.base, "refresh-1")]);
+    let durable: Value = serde_json::from_slice(&std::fs::read(home.path().join("grant.json")).unwrap()).unwrap();
+    assert_eq!(durable["grant"]["refresh_token"], "refresh-2");
+}

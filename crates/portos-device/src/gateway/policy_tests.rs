@@ -63,3 +63,13 @@ fn only_the_exact_pong_is_a_keepalive_reply() {
     assert_eq!(PING, "ping");
     assert_eq!(KEEPALIVE, Duration::from_secs(45));
 }
+
+#[test]
+fn a_token_lost_in_transit_retries_and_only_a_refused_grant_stops() {
+    assert_eq!(token_stop(&AuthError::Transport), None);
+    assert_eq!(auth_reason(&AuthError::Transport), "token_transport");
+    assert_eq!(token_stop(&AuthError::RelinkRequired), Some(Ended::Relink));
+    for error in [AuthError::Protocol, AuthError::Storage, AuthError::Discovery] {
+        assert_eq!(token_stop(&error), Some(Ended::Unavailable));
+    }
+}
