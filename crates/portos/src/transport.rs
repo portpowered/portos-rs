@@ -19,21 +19,31 @@ impl HttpRequest {
     }
 }
 
-/// `Debug` never shows the `Authorization` header's value.
+/// Headers whose values are credentials: never logged.
+pub const SENSITIVE_HEADERS: &[&str] = &["authorization", "proxy-authorization", "dpop", "cookie", "set-cookie"];
+
+/// The headers with every credential value ([`SENSITIVE_HEADERS`]) replaced by `<redacted>`.
+#[must_use]
+pub fn redact_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let sensitive = SENSITIVE_HEADERS.iter().any(|secret| name.eq_ignore_ascii_case(secret));
+            let shown = if sensitive { "<redacted>" } else { value.as_str() };
+            (name.clone(), shown.to_owned())
+        })
+        .collect()
+}
+
+/// The `X-Request-Id` of a response.
+pub(crate) fn request_id(response: &HttpResponse) -> Option<String> {
+    response.header("X-Request-Id").map(str::to_owned)
+}
+
+/// `Debug` never shows a credential header's value (see [`redact_headers`]).
 impl fmt::Debug for HttpRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let headers: Vec<(&str, &str)> = self
-            .headers
-            .iter()
-            .map(|(name, value)| {
-                let shown = if name.eq_ignore_ascii_case("authorization") {
-                    "<redacted>"
-                } else {
-                    value
-                };
-                (name.as_str(), shown)
-            })
-            .collect();
+        let headers = redact_headers(&self.headers);
         f.debug_struct("HttpRequest")
             .field("method", &self.method)
             .field("url", &self.url)
@@ -110,12 +120,27 @@ impl ReqwestTransport {
     ///
     /// [`TransportError`] when the TLS backend cannot start.
     pub fn new(timeout: Duration) -> Result<Self, TransportError> {
+        Self::with_timeouts(timeout, timeout.min(Duration::from_secs(10)))
+    }
+
+    /// A transport with a request timeout and a separate connect timeout.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError`] when the TLS backend cannot start.
+    pub fn with_timeouts(request: Duration, connect: Duration) -> Result<Self, TransportError> {
         let client = reqwest::Client::builder()
-            .timeout(timeout)
-            .connect_timeout(timeout.min(Duration::from_secs(10)))
+            .timeout(request)
+            .connect_timeout(connect)
             .build()
             .map_err(|error| classify(&error))?;
         Ok(Self { client })
+    }
+
+    /// Your own reqwest client (proxies, TLS roots, pool settings, middleware-free timeouts).
+    #[must_use]
+    pub fn from_client(client: reqwest::Client) -> Self {
+        Self { client }
     }
 }
 

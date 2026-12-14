@@ -2,7 +2,7 @@
 use std::time::SystemTime;
 
 /// A value that is only ever exposed by borrowing; it has no `Debug`, `Display` or `Serialize`.
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(transparent)]
 pub struct Secret<T>(T);
 
@@ -17,7 +17,7 @@ impl<T> Secret<T> {
 }
 
 /// Wall time behind one seam, so tests own time.
-pub trait Clock {
+pub trait Clock: Send + Sync {
     fn now(&self) -> SystemTime;
 }
 
