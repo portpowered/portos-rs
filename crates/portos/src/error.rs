@@ -20,6 +20,9 @@ pub enum Error {
     /// No access token could be obtained. The message never contains a credential.
     #[error("Port OS authentication failed: {0}")]
     Auth(String),
+    /// An OAuth endpoint (token, device authorization, revocation) refused the request.
+    #[error(transparent)]
+    OAuth(crate::auth::OAuthError),
     /// The client was configured with an invalid value.
     #[error("invalid Port OS client configuration: {0}")]
     Config(String),
@@ -52,6 +55,8 @@ pub struct ApiError {
     pub body: Option<serde_json::Value>,
     /// The `Retry-After` delay the server asked for, if any.
     pub retry_after: Option<Duration>,
+    /// The `X-Request-Id` response header, to quote when reporting a problem.
+    pub request_id: Option<String>,
 }
 
 impl ApiError {
@@ -82,6 +87,7 @@ impl ApiError {
             details: body.as_ref().and_then(|value| value.get("details")).cloned(),
             body,
             retry_after: crate::retry::retry_after(response),
+            request_id: crate::transport::request_id(response),
         }
     }
 }

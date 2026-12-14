@@ -7,3 +7,6 @@ disallowed-methods = [
     { path = "std::time::SystemTime::now", reason = "Read wall time through Clock" },
     { path = "std::time::Instant::now", reason = "Read monotonic time through the clock boundary" },
 ]
+
+# DPoP (RFC 9449) is a name, not code; ".." keeps the defaults.
+doc-valid-idents = ["DPoP", ".."]

@@ -1095,12 +1095,15 @@ dependencies = [
 
 [[package]]
 name = "portos"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
+ "p256",
  "rand_core 0.6.4",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "url",
