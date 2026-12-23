@@ -401,6 +401,7 @@ impl AuthClient {
         let resource = state.record.resource.clone();
         let grant = self.redeem_refresh(state, &resource).await?;
         if state.endpoint.as_ref().is_some_and(|access| access.matches(&grant)) {
+            self.reinstate(state)?;
             return Err(AuthError::Protocol);
         }
         self.publish(state, Some(grant), Commit::Mcp)

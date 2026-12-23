@@ -434,3 +434,27 @@ async fn t3_endpoint_refresh_lost_in_transit_keeps_the_grant_and_retries() {
     let durable: Value = serde_json::from_slice(&std::fs::read(home.path().join("grant.json")).unwrap()).unwrap();
     assert_eq!(durable["grant"]["refresh_token"], "refresh-2");
 }
+
+/// An endpoint refresh refused with an OAuth error other than `invalid_grant`
+/// (here a `DPoP` proof a skewed clock signed) keeps the grant in memory and
+/// on disk, and the next refresh with it succeeds.
+#[tokio::test(start_paused = true)]
+async fn t3_endpoint_refresh_refused_other_than_invalid_grant_keeps_the_grant() {
+    let mock = Mock::start().await;
+    mock.set_epoch(EPOCH);
+    mock.enable_endpoint_audience().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let owner = linked(&mock, home.path(), &SCOPES).await;
+    let endpoint = owner.endpoint_grant(&mock.base).unwrap();
+    mock.fault("/custom/token", 400, json!({"error":"invalid_dpop_proof"}));
+    error(drive(endpoint.access_token()).await, AuthError::Protocol);
+    assert!(owner.has_grant());
+    assert_eq!(owner.endpoint_unready(&mock.base).await, None);
+    let durable: Value = serde_json::from_slice(&std::fs::read(home.path().join("grant.json")).unwrap()).unwrap();
+    assert_eq!(durable["grant"]["refresh_token"], "refresh-1");
+    mock.state.lock().unwrap().fault = None;
+    assert_eq!(
+        drive(endpoint.access_token()).await.unwrap().expose(),
+        "endpoint-access-2"
+    );
+}

@@ -102,25 +102,30 @@ impl AuthClient {
             self.now(),
         )
         .await;
-        match result {
+        let minted = match result {
             Ok(Reply::Value(pair)) => pair.grant(self.now(), &resources),
+            // Only the issuer's invalid_grant proves the refresh is spent or revoked.
             Err(refusal) if refusal.error == AuthError::RelinkRequired => {
                 self.publish(state, None, Commit::Unlink)?;
-                Err(AuthError::RelinkRequired)
-            }
-            Err(refusal) if refusal.transient() => {
-                // Kept even if the issuer may have rotated it: a spent refresh is refused (invalid_grant) and only that unlinks.
-                self.reinstate(state)?;
-                Err(AuthError::Transport)
+                return Err(AuthError::RelinkRequired);
             }
             Err(refusal) => Err(refusal.error),
             Ok(_) => Err(AuthError::Protocol),
+        };
+        if minted.is_err() {
+            // Any other answer (lost, overloaded, another OAuth error, an
+            // unusable reply) keeps the grant, even one the issuer may have
+            // rotated: replaying a spent refresh meets invalid_grant, and only
+            // that unlinks.
+            self.reinstate(state)?;
         }
+        minted
     }
 
-    /// Commit the grant again after a refresh that met no answer from the
-    /// issuer: the write-ahead copy without it is replaced, and it serves.
-    fn reinstate(&self, state: &mut State) -> Result<(), AuthError> {
+    /// Commit the grant again after a refresh that did not replace it and was
+    /// not refused as spent: the write-ahead copy without it is replaced, and
+    /// it serves.
+    pub(super) fn reinstate(&self, state: &mut State) -> Result<(), AuthError> {
         if self.writes_ahead(&state.record) {
             self.store.save(&state.record)?;
         }
@@ -186,6 +191,7 @@ impl EndpointGrant<'_> {
             || !valid_text(&minted.refresh_token)
             || minted.access_token == mcp.access_token
         {
+            self.owner.reinstate(state)?;
             return Err(AuthError::Protocol);
         }
         let grant = Secret::new(Grant {

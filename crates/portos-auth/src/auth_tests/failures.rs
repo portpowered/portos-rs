@@ -233,6 +233,26 @@ async fn t3_discovery_and_refresh_server_failures_are_redacted_without_retry() {
     assert_eq!(h.mock.refreshes(), 2);
 }
 
+/// Only `invalid_grant` proves a refresh spent: any other OAuth refusal (here
+/// `invalid_request`) keeps the grant in memory and on disk, also across a
+/// reload, and the next refresh with it succeeds.
+#[tokio::test(start_paused = true)]
+async fn t3_refresh_refused_other_than_invalid_grant_keeps_the_grant() {
+    let h = Harness::linked().await;
+    h.mock.fault("/custom/token", 400, json!({"error":"invalid_request"}));
+    error(drive(h.client.force_refresh()).await, AuthError::Protocol);
+    assert!(h.client.has_grant());
+    assert_eq!(h.record()["grant"]["refresh_token"], "refresh-1");
+    assert!(drive(h.reload()).await.unwrap().has_grant());
+    h.mock.state.lock().unwrap().fault = None;
+    assert_eq!(drive(h.client.force_refresh()).await.unwrap().expose(), "access-2");
+    assert_eq!(h.mock.refreshes(), 2);
+    h.mock.fault("/custom/token", 400, json!({"error":"invalid_grant"}));
+    error(drive(h.client.force_refresh()).await, AuthError::RelinkRequired);
+    assert!(!h.client.has_grant());
+    assert_eq!(h.record()["grant"], json!(null));
+}
+
 #[tokio::test(start_paused = true)]
 async fn t3_discovery_rejects_missing_unsupported_unsafe_or_redirected_metadata() {
     let mock = Mock::start().await;
