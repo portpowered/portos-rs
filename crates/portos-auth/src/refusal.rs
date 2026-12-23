@@ -45,15 +45,6 @@ impl Refusal {
         }
     }
 
-    /// A transport failure the issuer did not answer, or answered as
-    /// overloaded (408, 429, 5xx): it says nothing about the grant.
-    pub fn transient(&self) -> bool {
-        self.error == AuthError::Transport
-            && self
-                .status
-                .is_none_or(|status| status >= 500 || matches!(status, 408 | 429))
-    }
-
     pub fn at(self, step: &'static str) -> (LinkFailure, AuthError) {
         let failure = LinkFailure {
             step,

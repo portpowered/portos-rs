@@ -92,8 +92,11 @@ async fn t3_transport_errors_and_unexpected_refresh_poll_replies_are_safe() {
     h.mock
         .fault("/custom/token", 400, json!({"error":"authorization_pending"}));
     error(drive(h.client.force_refresh()).await, AuthError::Protocol);
-    error(drive(h.client.force_refresh()).await, AuthError::RelinkRequired);
+    // A poll reply to a refresh is unusable, not a spent refresh: the grant stays.
+    assert!(h.client.has_grant());
     assert_eq!(h.record()["grant"]["access_token"], "access-1");
+    h.mock.state.lock().unwrap().fault = None;
+    assert_eq!(drive(h.client.force_refresh()).await.unwrap().expose(), "access-2");
 }
 
 #[tokio::test(start_paused = true)]
